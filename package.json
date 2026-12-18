@@ -1,14 +1,14 @@
 {
-  "name": "flashloan-arb",
+  "name": "flashloan-arb-pro",
   "version": "1.0.1",
   "private": true,
   "workspaces": [
     "packages/*"
   ],
-  "description": "Flash-loan arbitrage tool (Aave V3 flash loans + Uniswap V2 style DEX routers) with a simulator, a guarded real-network CLI, and a desktop Testnet console on Sepolia that signs through the user's own MetaMask wallet.",
+  "description": "Flashloan-Arb-Pro: Aave V3 flash-loan arbitrage research console with an Electron desktop app, live scanner, Node.js CLI, simulator, and guarded Solidity executor.",
   "main": "app/main.js",
   "bin": {
-    "flashloan-arb": "scripts/cli.js"
+    "flashloan-arb-pro": "scripts/cli.js"
   },
   "scripts": {
     "app": "electron .",

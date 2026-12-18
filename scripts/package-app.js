@@ -6,7 +6,7 @@
  *
  *   npm run package
  *
- * Output: dist/FlashLoanArb-win32-x64/FlashLoanArb.exe (double-click to launch; no Node.js needed).
+ * Output: dist/Flashloan-Arb-Pro-win32-x64/Flashloan-Arb-Pro.exe (double-click to launch; no Node.js needed).
  *
  * The Electron runtime is copied from:
  *   1. the folder named by the ELECTRON_ZIP_DIR environment variable (must contain electron-v<version>-win32-x64.zip)
@@ -81,20 +81,20 @@ async function main() {
   const options = {
     dir: ROOT,
     out: outDir,
-    name: 'FlashLoanArb',
-    executableName: 'FlashLoanArb',
+    name: 'Flashloan-Arb-Pro',
+    executableName: 'Flashloan-Arb-Pro',
     platform: PLATFORM,
     arch: ARCH,
     overwrite: true,
     asar: true,
     prune: true,
     appVersion: pkg.version,
-    appCopyright: 'FlashLoan Arb',
+    appCopyright: 'Flashloan-Arb-Pro',
     win32metadata: {
-      CompanyName: 'FlashLoan Arb',
-      FileDescription: 'FlashLoan Arb - Sepolia testnet console',
-      ProductName: 'FlashLoan Arb',
-      OriginalFilename: 'FlashLoanArb.exe',
+      CompanyName: 'Flashloan-Arb-Pro',
+      FileDescription: 'Flashloan-Arb-Pro - arbitrage trading console',
+      ProductName: 'Flashloan-Arb-Pro',
+      OriginalFilename: 'Flashloan-Arb-Pro.exe',
     },
     ignore: shouldIgnore,
     quiet: true,
@@ -106,14 +106,14 @@ async function main() {
     console.log(`No local ${ZIP_NAME} found; @electron/packager will download Electron ${electronPkg.version}.`);
   }
 
-  console.log(`Packaging FlashLoanArb ${pkg.version} for ${PLATFORM}-${ARCH}...`);
+  console.log(`Packaging Flashloan-Arb-Pro ${pkg.version} for ${PLATFORM}-${ARCH}...`);
   const appPaths = await packager(options);
   for (const appPath of appPaths) {
-    const exe = PLATFORM === 'win32' ? path.join(appPath, 'FlashLoanArb.exe') : path.join(appPath, 'FlashLoanArb');
+    const exe = PLATFORM === 'win32' ? path.join(appPath, 'Flashloan-Arb-Pro.exe') : path.join(appPath, 'Flashloan-Arb-Pro');
     console.log(`Built ${appPath}`);
     console.log(`Executable: ${exe} (${fs.existsSync(exe) ? 'present' : 'MISSING'})`);
   }
-  console.log('Done. Double-click FlashLoanArb.exe to launch the UI.');
+  console.log('Done. Double-click Flashloan-Arb-Pro.exe to launch the UI.');
 }
 
 main().catch((err) => {

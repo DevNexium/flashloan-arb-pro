@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Electron main process for the FlashLoan Arb desktop UI.
+ * Electron main process for the Flashloan-Arb-Pro desktop UI.
  *
  * The renderer has no Node.js access (contextIsolation + sandbox + no nodeIntegration).
  * All work goes through the narrow IPC API exposed in preload.js:
@@ -25,7 +25,7 @@ if (SMOKE && process.env.FLASHLOAN_ARB_USER_DATA) {
   app.setPath('userData', path.resolve(process.env.FLASHLOAN_ARB_USER_DATA));
 }
 
-app.setAppUserModelId('com.flashloanarb.desktop');
+app.setAppUserModelId('com.flashloanarbpro.desktop');
 app.disableHardwareAcceleration();
 
 // Load .env (RPC overrides, CONTRACT_ADDRESS for scan-mode dry-run simulation) from the first location found.
@@ -100,7 +100,7 @@ function createWindow() {
     minHeight: 720,
     show: false,
     backgroundColor: '#070b14',
-    title: 'FlashLoan Arb — Arbitrage Console',
+    title: 'Flashloan-Arb-Pro — Arbitrage Console',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),

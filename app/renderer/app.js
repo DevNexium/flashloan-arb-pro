@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Renderer for the FlashLoan Arb Testnet Console.
+ * Renderer for the Flashloan-Arb-Pro trading console.
  *
  * Everything here is presentation + input validation. Chain reads, route optimisation, eth_call simulation,
  * receipt tracking and MetaMask signing all happen in the main process (app/main.js -> app/backend.js +

@@ -1,5 +1,5 @@
 {
-  "name": "@flashloan-arb/desktop",
+  "name": "@flashloan-arb-pro/desktop",
   "version": "1.0.1",
   "private": true,
   "main": "../../app/main.js"

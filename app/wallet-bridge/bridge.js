@@ -391,7 +391,7 @@
 
   function init() {
     if (!token) {
-      state.fatal = 'Missing bridge token. Open this page from the FlashLoan Arb desktop app (Connect MetaMask).';
+    state.fatal = 'Missing bridge token. Open this page from the Flashloan-Arb-Pro desktop app (Connect MetaMask).';
       render();
       return;
     }

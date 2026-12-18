@@ -2,7 +2,7 @@
 'use strict';
 
 /**
- * flashloan-arb CLI
+ * Flashloan-Arb-Pro CLI
  *   simulate   - "not real" mode: local paper trading, no wallet, no RPC, no transactions
  *   real scan  - read live chain reserves and report flash-loan arbitrage opportunities
  *   real run   - dry-run (eth_call) or --execute a real flash-loan arbitrage transaction
@@ -20,7 +20,7 @@ const { c } = require('../src/logger');
 const BOOLEAN_FLAGS = new Set(['random', 'reset', 'json', 'execute', 'help', 'version']);
 
 const HELP = `
-flashloan-arb - flash-loan arbitrage tool (Aave V3 flash loans + Uniswap V2 style DEX routers)
+Flashloan-Arb-Pro - flash-loan arbitrage research tool (Aave V3 + V2/V3-style DEXs)
 
 USAGE
   node scripts/cli.js <command> [options]

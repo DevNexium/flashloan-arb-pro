@@ -30,6 +30,8 @@
   const state = {
     info: null,
     mode: 'scan',
+    theme: 'dark',
+    language: 'en',
     networkId: 'ethereum',
     testnet: null,
     testnetLoadedAt: 0,
@@ -48,6 +50,8 @@
   };
 
   let readyResolve = null;
+  let routeSceneDispose = null;
+  let routeRenderToken = 0;
   const readyPromise = new Promise((resolve) => {
     readyResolve = resolve;
   });
@@ -355,7 +359,59 @@
       safety:
         'Read-only workspace: this window never signs or broadcasts a transaction in Live scan mode. Guarded mainnet execution stays in the CLI (real run --execute).',
     },
+    routes3d: {
+      title: 'Routes 3D',
+      subtitle: 'Explore actual pools and liquidity sources from your latest scan',
+      safety: 'Visualization of read-only scan data. Node sizing and route details use reported values only; no trade has been executed.',
+    },
   };
+
+  const MODE_COPY_FA = {
+    testnet: {
+      title: 'تست‌نت',
+      subtitle: 'سپولیا · تراکنش زنجیره‌ای با امضای MetaMask · بدون پول واقعی',
+      safety: 'فقط تست‌نت: تراکنش‌ها با MetaMask روی سپولیا امضا می‌شوند و از ETH آزمایشی استفاده می‌کنند. اجرای Mainnet فقط از CLI و با کنترل‌های ایمنی فعال است.',
+    },
+    scan: {
+      title: 'اسکن زنده · فقط‌خواندنی',
+      subtitle: 'دادهٔ زندهٔ استخرها · اسکن و شبیه‌سازی · بدون امضا و ارسال تراکنش',
+      safety: 'این فضا فقط‌خواندنی است و تراکنشی امضا یا منتشر نمی‌کند.',
+    },
+    routes3d: {
+      title: 'مسیرها · سه‌بعدی',
+      subtitle: 'نمایش استخرها و منابع نقدینگی بر پایهٔ آخرین اسکن',
+      safety: 'نمایش داده‌های اسکن فقط‌خواندنی؛ اندازهٔ گره‌ها و جزئیات مسیر فقط از داده‌های گزارش‌شده استفاده می‌کنند.',
+    },
+  };
+
+  function applyAppearance() {
+    document.documentElement.dataset.theme = state.theme;
+    document.documentElement.lang = state.language;
+    document.documentElement.dir = state.language === 'fa' ? 'rtl' : 'ltr';
+    $('appearance-theme').value = state.theme;
+    $('appearance-language').value = state.language;
+    const persian = state.language === 'fa';
+    const translations = persian
+      ? { workspace: 'فضای کاری', network: 'شبکه', testnet: 'تست‌نت', safety: 'ایمنی', settings: 'تنظیمات', openState: 'باز کردن پوشهٔ داده', testnetMode: 'تست‌نت', testnetSub: 'سپولیا · تراکنش آزمایشی با MetaMask', scanMode: 'اسکن زنده', scanSub: 'Mainnet و L2 · فقط‌خواندنی' }
+      : { workspace: 'Workspace', network: 'Network', testnet: 'Testnet', safety: 'Safety', settings: 'Settings', openState: 'Open state folder', testnetMode: 'Testnet', testnetSub: 'Sepolia · real trades via MetaMask', scanMode: 'Live scan', scanSub: 'Mainnet & L2s · read-only' };
+    const labels = document.querySelectorAll('.sidebar .side-label');
+    if (labels[0]) labels[0].textContent = translations.workspace;
+    if (labels[1]) labels[1].textContent = translations.network;
+    if (labels[2]) labels[2].textContent = translations.testnet;
+    if (labels[3]) labels[3].textContent = translations.safety;
+    $('settings-btn').textContent = translations.settings;
+    $('open-state-btn').textContent = translations.openState;
+    const testnetButton = document.querySelector('.mode-btn[data-mode="testnet"]');
+    const scanButton = document.querySelector('.mode-btn[data-mode="scan"]');
+    const routesButton = document.querySelector('.mode-btn[data-mode="routes3d"]');
+    testnetButton.querySelector('.mode-title').textContent = translations.testnetMode;
+    testnetButton.querySelector('.mode-sub').textContent = translations.testnetSub;
+    scanButton.querySelector('.mode-title').textContent = translations.scanMode;
+    scanButton.querySelector('.mode-sub').textContent = translations.scanSub;
+    routesButton.querySelector('.mode-title').textContent = persian ? 'مسیرها · سه‌بعدی' : 'Routes 3D';
+    routesButton.querySelector('.mode-sub').textContent = persian ? 'نمایش داده‌های آخرین اسکن' : 'Explore the latest scan data';
+    syncModeUI();
+  }
 
   function syncModeUI() {
     for (const btn of document.querySelectorAll('.mode-btn')) {
@@ -365,23 +421,64 @@
     }
     $('testnet-view').hidden = state.mode !== 'testnet';
     $('scan-view').hidden = state.mode !== 'scan';
+    $('routes3d-view').hidden = state.mode !== 'routes3d';
     $('network-group').hidden = state.mode !== 'scan';
     $('testnet-side-group').hidden = state.mode !== 'testnet';
-    const copy = MODE_COPY[state.mode];
+    const copy = (state.language === 'fa' ? MODE_COPY_FA : MODE_COPY)[state.mode];
     setText('view-title', copy.title);
     setText('view-subtitle', copy.subtitle);
     setText('side-safety', copy.safety);
     updatePill();
     refreshButtons();
+    if (state.mode === 'routes3d') renderRoutes3D();
+    else if (routeSceneDispose) { routeSceneDispose(); routeSceneDispose = null; }
   }
 
   function setMode(mode) {
-    const next = mode === 'scan' ? 'scan' : 'testnet';
+    const next = ['scan', 'routes3d'].includes(mode) ? mode : 'testnet';
     if (state.mode === next) return;
     state.mode = next;
     store.set('mode-v2', next);
     syncModeUI();
     if (next === 'testnet') loadTestnet({ quiet: true });
+  }
+
+  async function renderRoutes3D() {
+    const token = ++routeRenderToken;
+    if (routeSceneDispose) { routeSceneDispose(); routeSceneDispose = null; }
+    const host = $('routes-canvas');
+    host.replaceChildren();
+    const fallback = $('routes-fallback');
+    fallback.hidden = true;
+    const { routeGraphFromScan } = await import('./routes-data.mjs');
+    if (token !== routeRenderToken || state.mode !== 'routes3d') return;
+    const graph = routeGraphFromScan(state.scan);
+    if (!graph) {
+      $('routes-pair').textContent = state.scan?.results?.length ? 'No complete pool data' : 'No scan available';
+      $('routes-summary').textContent = state.scan?.results?.length ? 'The latest scan has no successfully loaded pools to visualize.' : 'Run a live scan to map discovered pools and liquidity sources.';
+      $('routes-detail').textContent = 'Failed and incomplete pairs remain visible in the Live scan table with their reason; no placeholder nodes are shown here.';
+      fallback.textContent = $('routes-summary').textContent;
+      fallback.hidden = false;
+      return;
+    }
+    $('routes-pair').textContent = graph.pair;
+    $('routes-summary').textContent = `${graph.status} · ${graph.summary}`;
+    $('routes-detail').textContent = `${graph.nodes.length} nodes · ${graph.edges.length} pool/liquidity relationships. Select a node for its exact scan details.`;
+    const quality = store.get('routes-quality', 'balanced');
+    if (quality === 'off') {
+      fallback.textContent = `${graph.pair} · ${graph.status} · ${graph.summary}. 3D is disabled in Settings; use the Live scan table for the exact pair data.`;
+      fallback.hidden = false;
+      return;
+    }
+    try {
+      const { mountRouteScene } = await import('./routes-scene.ts');
+      if (token !== routeRenderToken || state.mode !== 'routes3d') return;
+      routeSceneDispose = mountRouteScene(host, graph, (detail) => { $('routes-detail').textContent = detail; }, quality);
+      $('routes-reset').onclick = () => renderRoutes3D();
+    } catch (error) {
+      fallback.textContent = `3D view unavailable: ${error?.message || 'WebGL could not be started'}. The scan data remains available in Live scan.`;
+      fallback.hidden = false;
+    }
   }
 
   function scanNetworks() {
@@ -1904,6 +2001,7 @@
       if (!res || res.ok === false) throw new Error((res && res.error) || 'Scan failed');
       state.scan = res;
       state.scanError = null;
+      if (state.mode === 'routes3d') renderRoutes3D();
       rememberScan(res);
       renderScan();
       const s = res.summary;
@@ -2281,6 +2379,21 @@
     }
     $('network-select').addEventListener('change', onNetworkChange);
     $('settings-btn').addEventListener('click', openRpcSettings);
+    $('appearance-theme').addEventListener('change', () => {
+      state.theme = $('appearance-theme').value === 'light' ? 'light' : 'dark';
+      store.set('theme', state.theme);
+      applyAppearance();
+    });
+    $('appearance-language').addEventListener('change', () => {
+      state.language = $('appearance-language').value === 'fa' ? 'fa' : 'en';
+      store.set('language', state.language);
+      applyAppearance();
+    });
+    $('routes-quality').value = store.get('routes-quality', 'balanced');
+    $('routes-quality').addEventListener('change', () => {
+      store.set('routes-quality', $('routes-quality').value);
+      if (state.mode === 'routes3d') renderRoutes3D();
+    });
     $('rpc-test-btn').addEventListener('click', testRpcSettings);
     $('rpc-save-btn').addEventListener('click', saveRpcSettings);
 
@@ -2399,6 +2512,8 @@
         return;
       }
       state.networkId = store.get('network', 'ethereum');
+      state.theme = store.get('theme', 'dark') === 'light' ? 'light' : 'dark';
+      state.language = store.get('language', 'en') === 'fa' ? 'fa' : 'en';
       try {
         const savedHistory = JSON.parse(store.get('scan-history', '[]'));
         state.scanHistory = Array.isArray(savedHistory) ? savedHistory.slice(0, 20) : [];
@@ -2410,9 +2525,10 @@
       renderScan();
       renderDry();
       const savedMode = store.get('mode-v2', 'scan');
-      state.mode = savedMode === 'testnet' ? 'testnet' : 'scan';
+      state.mode = ['testnet', 'scan', 'routes3d'].includes(savedMode) ? savedMode : 'scan';
       renderWallet();
       syncModeUI();
+      applyAppearance();
       await loadTestnet({ quiet: true });
       pollWallet();
       setInterval(pollWallet, 2500);
@@ -2613,6 +2729,16 @@
       checks.scanPerformanceShown = $('scan-kpi-duration').textContent === '42 ms' && $('scan-kpi-rss').textContent === '80.0 MB';
       checks.scanGapRendered = document.querySelectorAll('#scan-gap-list .scan-gap-item').length === 1;
       checks.scanHistorySaved = state.scanHistory.length === 1 && document.querySelectorAll('#scan-history-body tr').length === 1;
+      setMode('routes3d');
+      checks.routesViewShown = !$('routes3d-view').hidden && $('scan-view').hidden;
+      checks.routesRenderFallbackOrCanvas = await waitFor(() => $('routes-fallback').hidden === false || $('routes-canvas').querySelector('canvas'), 8000);
+      checks.routesUseScanPair = $('routes-pair').textContent === state.scan.results[0].pair;
+      $('routes-quality').value = 'off';
+      $('routes-quality').dispatchEvent(new Event('change'));
+      checks.routesQualityOff = await waitFor(() => !$('routes-fallback').hidden && $('routes-fallback').textContent.includes('3D is disabled'), 3000);
+      $('routes-quality').value = 'balanced';
+      $('routes-quality').dispatchEvent(new Event('change'));
+      setMode('scan');
       state.scanError = 'RPC request timed out';
       renderScan();
       checks.scanFailurePersists = !$('scan-error').hidden && $('scan-error').textContent.includes('RPC request timed out');
@@ -2646,6 +2772,21 @@
       setMode('testnet');
       await loadTestnet({ quiet: true });
       checks.testnetStillShown = state.mode === 'testnet' && Boolean(state.testnet) && state.testnet.history.length === 4;
+
+      $('settings-btn').click();
+      checks.settingsOpens = await waitFor(() => $('rpc-settings-dialog').open, 3000);
+      $('appearance-theme').value = 'light';
+      $('appearance-theme').dispatchEvent(new Event('change'));
+      checks.lightTheme = document.documentElement.dataset.theme === 'light';
+      $('appearance-language').value = 'fa';
+      $('appearance-language').dispatchEvent(new Event('change'));
+      checks.persianRtl = document.documentElement.lang === 'fa' && document.documentElement.dir === 'rtl' && $('view-title').textContent.includes('تست');
+      $('appearance-language').value = 'en';
+      $('appearance-language').dispatchEvent(new Event('change'));
+      $('appearance-theme').value = 'dark';
+      $('appearance-theme').dispatchEvent(new Event('change'));
+      $('rpc-settings-dialog').close();
+      checks.preferencesRestore = document.documentElement.lang === 'en' && document.documentElement.dataset.theme === 'dark';
 
       checks.passed = Object.entries(checks).every(([k, v]) => typeof v === 'string' || k === 'passed' || v === true);
       return { ok: Boolean(checks.passed), checks };

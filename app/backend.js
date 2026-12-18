@@ -197,6 +197,9 @@ function _enrichScanResult(network, r) {
         version: p.version || 2,
         pairAddress: p.pair,
         feeBps: p.feeBps,
+        liquidityUsdRaw: p.liquidityUsd === undefined || p.liquidityUsd === null ? null : String(p.liquidityUsd),
+        reserveXRaw: p.version === 3 || p.reserveX === undefined || p.reserveX === null ? null : String(p.reserveX),
+        reserveYRaw: p.version === 3 || p.reserveY === undefined || p.reserveY === null ? null : String(p.reserveY),
         feePct: (p.feeBps / 100).toFixed(2),
         ...(isV3
           ? {

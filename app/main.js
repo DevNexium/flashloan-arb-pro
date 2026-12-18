@@ -93,11 +93,16 @@ const maskRpc = (value) => String(value || '').split(',').map((raw) => {
 }).join(', ');
 
 function createWindow() {
+  const requestedSize = SMOKE && /^(\d{3,4})x(\d{3,4})$/.exec(process.env.FLASHLOAN_ARB_SCREENSHOT_SIZE || '');
+  const width = requestedSize ? Number(requestedSize[1]) : 1400;
+  const height = requestedSize ? Number(requestedSize[2]) : 940;
   mainWindow = new BrowserWindow({
-    width: 1400,
-    height: 940,
-    minWidth: 1100,
-    minHeight: 720,
+    // Chromium capture excludes the native frame, so compensate to make the requested content PNG exact.
+    width: requestedSize ? width + 16 : width,
+    height: requestedSize ? height + 48 : height,
+    useContentSize: Boolean(SMOKE && requestedSize),
+    minWidth: Math.min(width, 1100),
+    minHeight: Math.min(height, 720),
     show: false,
     backgroundColor: '#070b14',
     title: 'Flashloan-Arb-Pro — Arbitrage Console',
@@ -120,7 +125,7 @@ function createWindow() {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
 
-  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  mainWindow.loadFile(path.join(__dirname, 'renderer', 'dist', 'index.html'));
 
   if (SMOKE) {
     const timer = setTimeout(() => {
@@ -154,6 +159,20 @@ function createWindow() {
 async function captureScreenshots(win, dir) {
   fs.mkdirSync(dir, { recursive: true });
   const wc = win.webContents;
+  const viewport = SMOKE && /^([1-9]\d{2,3})x([1-9]\d{2,3})$/.exec(process.env.FLASHLOAN_ARB_SCREENSHOT_SIZE || '');
+  let emulatedCapture = false;
+  if (viewport && !wc.debugger.isAttached()) {
+    try {
+      wc.debugger.attach('1.3');
+      await wc.debugger.sendCommand('Page.enable');
+      await wc.debugger.sendCommand('Page.setDeviceMetricsOverride', {
+        width: Number(viewport[1]), height: Number(viewport[2]), deviceScaleFactor: 1, mobile: false,
+      });
+      emulatedCapture = true;
+    } catch {
+      if (wc.debugger.isAttached()) wc.debugger.detach();
+    }
+  }
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const js = (code) => wc.executeJavaScript(code);
   // Hidden windows do not repaint reliably, so show the window while capturing and let two animation frames pass.
@@ -166,8 +185,13 @@ async function captureScreenshots(win, dir) {
     await settle();
     wc.invalidate();
     await wait(120);
-    const image = await wc.capturePage();
-    fs.writeFileSync(path.join(dir, name), image.toPNG());
+    if (emulatedCapture) {
+      const { data } = await wc.debugger.sendCommand('Page.captureScreenshot', { format: 'png', fromSurface: true, captureBeyondViewport: true });
+      fs.writeFileSync(path.join(dir, name), Buffer.from(data, 'base64'));
+    } else {
+      const image = await wc.capturePage();
+      fs.writeFileSync(path.join(dir, name), image.toPNG());
+    }
   };
   const scrollToId = (id, block = 'start') =>
     js(`document.getElementById(${JSON.stringify(id)}).scrollIntoView({ block: ${JSON.stringify(block)} }); true`);
@@ -193,12 +217,35 @@ async function captureScreenshots(win, dir) {
   await snap('scan-top.png');
   await scrollToId('dry-card');
   await snap('scan-dry.png');
+  await js(`document.querySelector('.mode-btn[data-mode="routes3d"]').click(); true`);
+  await wait(900);
+  await js(`document.querySelector('.main').scrollTo(0, 0); true`);
+  await snap('routes3d.png');
+
+  // Appearance preferences: capture the supported Persian RTL shell and light palette as visual QA.
+  await js(`document.querySelector('.main').scrollTo(0, 0); document.getElementById('settings-btn').click(); true`);
+  await wait(250);
+  await js(`document.getElementById('appearance-theme').value = 'light'; document.getElementById('appearance-theme').dispatchEvent(new Event('change')); document.getElementById('appearance-language').value = 'fa'; document.getElementById('appearance-language').dispatchEvent(new Event('change')); document.getElementById('rpc-settings-dialog').close(); true`);
+  await js(`document.querySelector('.mode-btn[data-mode="testnet"]').click(); document.querySelector('.main').scrollTo(0, 0); true`);
+  await snap('testnet-top-fa.png');
+  await js(`document.querySelector('.mode-btn[data-mode="scan"]').click(); document.querySelector('.main').scrollTo(0, 0); true`);
+  await snap('scan-top-fa.png');
+  await scrollToId('dry-card');
+  await snap('scan-dry-fa.png');
+  await js(`document.querySelector('.mode-btn[data-mode="routes3d"]').click(); true`);
+  await wait(900);
+  await js(`document.querySelector('.main').scrollTo(0, 0); true`);
+  await snap('routes3d-fa.png');
+  if (emulatedCapture) {
+    await wc.debugger.sendCommand('Page.clearDeviceMetricsOverride').catch(() => {});
+    wc.debugger.detach();
+  }
 }
 
 function handle(channel, fn) {
   ipcMain.handle(channel, async (event, payload) => {
     try {
-      const expectedUrl = pathToFileURL(path.join(__dirname, 'renderer', 'index.html')).href;
+      const expectedUrl = pathToFileURL(path.join(__dirname, 'renderer', 'dist', 'index.html')).href;
       const frame = event.senderFrame;
       if (
         !mainWindow ||

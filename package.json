@@ -11,15 +11,17 @@
     "flashloan-arb-pro": "scripts/cli.js"
   },
   "scripts": {
-    "app": "electron .",
-    "smoke": "node scripts/smoke-app.js",
-    "package": "node scripts/package-app.js",
+    "app": "vite build && electron .",
+    "smoke": "vite build && node scripts/smoke-app.js",
+    "package": "vite build && node scripts/package-app.js",
+    "renderer:build": "vite build",
+    "renderer:typecheck": "tsc --noEmit",
     "compile": "node scripts/compile.js",
     "simulate": "node scripts/cli.js simulate",
     "scan": "node scripts/cli.js real scan",
     "benchmark:scan": "node scripts/benchmark-scan.js",
     "bot": "node scripts/cli.js bot",
-    "test": "node --test test/amm.test.js test/simulator.test.js test/config.test.js test/contract.test.js test/app.test.js test/testnet.test.js test/wallet-bridge.test.js test/bot.test.js",
+    "test": "node --test test/amm.test.js test/simulator.test.js test/config.test.js test/contract.test.js test/app.test.js test/testnet.test.js test/wallet-bridge.test.js test/bot.test.js test/routes-data.test.js",
     "test:unit": "node --test test/amm.test.js test/simulator.test.js test/config.test.js test/app.test.js test/testnet.test.js test/wallet-bridge.test.js test/bot.test.js",
     "test:evm": "node --test test/contract.test.js",
     "test:fork": "node --test test/fork/fork.test.js",
@@ -29,13 +31,25 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "5.3.2",
+    "@fontsource-variable/roboto-mono": "5.3.1",
+    "@fontsource-variable/vazirmatn": "5.3.0",
     "dotenv": "^18.0.10",
     "ethers": "^6.17.0",
-    "solc": "0.8.30"
+    "solc": "0.8.30",
+    "three": "0.187.0"
+  },
+  "overrides": {
+    "ethers": { "ws": "8.23.0" },
+    "tmp": "0.2.7"
   },
   "devDependencies": {
     "@electron/packager": "^20.3.1",
+    "@types/node": "^26.6.12",
+    "@types/three": "0.187.0",
     "electron": "^45.8.1",
-    "hardhat": "^2.30.0"
+    "hardhat": "^2.30.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }

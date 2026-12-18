@@ -2,10 +2,9 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'none'" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Flashloan-Arb-Pro — Trading Console</title>
-    <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <div class="app">
@@ -14,7 +13,7 @@
           <div class="brand-mark" aria-hidden="true">&#9889;</div>
           <div>
             <div class="brand-name">Flashloan-Arb-Pro</div>
-            <div class="brand-sub">Testnet console</div>
+            <div class="brand-sub">Research terminal</div>
           </div>
         </div>
 
@@ -28,6 +27,10 @@
             <button type="button" class="mode-btn" data-mode="scan" aria-pressed="false">
               <span class="mode-title">Live scan</span>
               <span class="mode-sub">Mainnet &amp; L2s &middot; read-only</span>
+            </button>
+            <button type="button" class="mode-btn" data-mode="routes3d" aria-pressed="false">
+              <span class="mode-title">Routes 3D</span>
+              <span class="mode-sub">Explore the latest scan data</span>
             </button>
           </div>
         </div>
@@ -50,7 +53,7 @@
           <p class="side-note" id="side-safety"></p>
         </div>
 
-        <div class="side-group"><button type="button" class="btn btn-ghost btn-block" id="settings-btn">RPC Settings</button></div>
+        <div class="side-group"><button type="button" class="btn btn-ghost btn-block" id="settings-btn">Settings</button></div>
 
         <div class="side-group">
           <button type="button" class="btn btn-ghost btn-block" id="open-state-btn">Open state folder</button>
@@ -372,6 +375,17 @@
           </div>
         </section>
 
+        <section id="routes3d-view" class="view routes-view" hidden>
+          <div class="routes-toolbar card">
+            <div><div class="eyebrow">Live scan visualization</div><h2 id="routes-pair">No scan available</h2><p class="muted" id="routes-summary">Run a live scan to map discovered pools and liquidity sources.</p></div>
+            <button type="button" class="btn btn-ghost" id="routes-reset">Reset view</button>
+          </div>
+          <div class="routes-layout">
+            <div class="card routes-canvas-card"><div id="routes-canvas" class="routes-canvas" role="img" aria-label="3D visualization of the latest live scan route data"></div><div id="routes-fallback" class="routes-fallback" hidden></div></div>
+            <aside class="card routes-details"><div class="card-title">Route details</div><p id="routes-detail" class="muted">Pool and token details from the latest scan appear here.</p><div class="routes-legend"><span><i class="legend-flash"></i>Flash source</span><span><i class="legend-token"></i>Token</span><span><i class="legend-pool"></i>DEX pool</span></div><p class="fineprint">Node size reflects reported liquidity only when available. Values are scan estimates, not executed trades.</p></aside>
+          </div>
+        </section>
+
         <!-- ============================== SCAN VIEW (read-only) ============================== -->
         <section id="scan-view" class="view" hidden>
           <div class="notice notice-amber">
@@ -576,8 +590,13 @@
         <div class="fineprint" id="rpc-settings-saved"></div>
         <div class="settings-actions"><button type="button" class="btn btn-ghost" id="rpc-test-btn">Test RPC</button><button type="button" class="btn btn-primary" id="rpc-save-btn">Save RPC</button></div>
         <div class="scan-error" id="rpc-settings-result" role="status" hidden></div>
+        <div class="settings-divider"></div>
+        <div class="settings-section-title">Appearance</div>
+        <label class="field"><span>Theme</span><select id="appearance-theme" class="select"><option value="dark">Dark</option><option value="light">Light</option></select></label>
+        <label class="field"><span>Language</span><select id="appearance-language" class="select"><option value="en">English</option><option value="fa">فارسی</option></select></label>
+        <label class="field"><span>3D quality</span><select id="routes-quality" class="select"><option value="high">High</option><option value="balanced" selected>Balanced</option><option value="low">Low</option><option value="off">Off</option></select></label>
       </form>
     </dialog>
-    <script src="app.js"></script>
+    <script type="module" src="/main.ts"></script>
   </body>
 </html>

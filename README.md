@@ -119,6 +119,8 @@ The renamed executable is `dist\Flashloan-Arb-Pro-win32-x64\Flashloan-Arb-Pro.ex
 ## Safety model and limitations
 
 - The Solidity contract checks the Aave callback sender and initiator, restricts privileged calls to the owner, validates routes, enforces a minimum profit atomically, and exposes owner recovery functions. Review the source and tests; the contract has not been independently audited.
+- The Testnet ticket requires entering a positive minimum-profit floor greater than 0. Once the flash loan and premium are repaid, the contract forwards realised profit to the owner wallet in the borrowed token; pre-existing balances remain in the contract.
+- The contract enforces the required positive min profit on-chain; a transaction that does not meet the floor reverts atomically.
 - Swap calls use output protections. A revert protects principal atomically but still costs gas when broadcast.
 - CLI broadcasting is opt-in. Desktop transaction signing is through MetaMask on Sepolia; read-only scanning does not sign.
 - No profitability is promised. Competition, stale state, slippage, provider latency, gas, and transaction inclusion can erase a quoted spread.

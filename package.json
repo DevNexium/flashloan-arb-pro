@@ -1,0 +1,41 @@
+{
+  "name": "flashloan-arb",
+  "version": "1.0.1",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "description": "Flash-loan arbitrage tool (Aave V3 flash loans + Uniswap V2 style DEX routers) with a simulator, a guarded real-network CLI, and a desktop Testnet console on Sepolia that signs through the user's own MetaMask wallet.",
+  "main": "app/main.js",
+  "bin": {
+    "flashloan-arb": "scripts/cli.js"
+  },
+  "scripts": {
+    "app": "electron .",
+    "smoke": "node scripts/smoke-app.js",
+    "package": "node scripts/package-app.js",
+    "compile": "node scripts/compile.js",
+    "simulate": "node scripts/cli.js simulate",
+    "scan": "node scripts/cli.js real scan",
+    "benchmark:scan": "node scripts/benchmark-scan.js",
+    "bot": "node scripts/cli.js bot",
+    "test": "node --test test/amm.test.js test/simulator.test.js test/config.test.js test/contract.test.js test/app.test.js test/testnet.test.js test/wallet-bridge.test.js test/bot.test.js",
+    "test:unit": "node --test test/amm.test.js test/simulator.test.js test/config.test.js test/app.test.js test/testnet.test.js test/wallet-bridge.test.js test/bot.test.js",
+    "test:evm": "node --test test/contract.test.js",
+    "test:fork": "node --test test/fork/fork.test.js",
+    "deploy": "node scripts/deploy.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "ethers": "^6.17.0",
+    "solc": "0.8.30"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.8.1",
+    "hardhat": "^2.30.0"
+  }
+}

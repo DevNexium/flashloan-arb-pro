@@ -19,6 +19,20 @@ Flashloan-Arb-Pro provides four distinct workflows:
 
 An experimental **headless observer** can subscribe to WebSocket block and pool-log events outside Electron. It currently records telemetry only: it does not rebuild pool state, identify profitable routes, or submit transactions.
 
+## Desktop screenshots
+
+These screenshots are captured at the listed renderer sizes by the Electron smoke harness. The wallet and on-chain values in them are deterministic mock fixtures for visual QA; they are not live balances or trading results.
+
+| Live scan · 1366×768 | Testnet · Persian RTL, light · 1366×768 |
+| --- | --- |
+| ![Live scan at 1366 by 768](docs/screenshots/scan-dashboard-1366.png) | ![Testnet dashboard in Persian RTL and light theme](docs/screenshots/testnet-dashboard-fa-light-1366.png) |
+
+| Routes 3D · 1366×768 | Routes 3D · Persian RTL · 1366×768 |
+| --- | --- |
+| ![Routes 3D at 1366 by 768](docs/screenshots/routes-3d-1366.png) | ![Routes 3D in Persian RTL at 1366 by 768](docs/screenshots/routes-3d-fa-1366.png) |
+
+[Live scan at 1920×1080](docs/screenshots/scan-dashboard-1920.png)
+
 ## What the scanner models
 
 - Configured networks: Ethereum, BNB Smart Chain, Polygon, Arbitrum, and Sepolia.
@@ -119,7 +133,7 @@ The renamed executable is `dist\Flashloan-Arb-Pro-win32-x64\Flashloan-Arb-Pro.ex
 ## Safety model and limitations
 
 - The Solidity contract checks the Aave callback sender and initiator, restricts privileged calls to the owner, validates routes, enforces a minimum profit atomically, and exposes owner recovery functions. Review the source and tests; the contract has not been independently audited.
-- The Testnet ticket requires entering a positive minimum-profit floor greater than 0. Once the flash loan and premium are repaid, the contract forwards realised profit to the owner wallet in the borrowed token; pre-existing balances remain in the contract.
+- The testnet ticket requires entering a positive minimum-profit floor greater than 0. Once the flash loan and premium are repaid, the contract forwards realised profit to the owner wallet in the borrowed token; pre-existing balances remain in the contract.
 - The contract enforces the required positive min profit on-chain; a transaction that does not meet the floor reverts atomically.
 - Swap calls use output protections. A revert protects principal atomically but still costs gas when broadcast.
 - CLI broadcasting is opt-in. Desktop transaction signing is through MetaMask on Sepolia; read-only scanning does not sign.
@@ -127,6 +141,8 @@ The renamed executable is `dist\Flashloan-Arb-Pro-win32-x64\Flashloan-Arb-Pro.ex
 - The bot observer is telemetry-only. It has no event-driven local pool state, arbitrage strategy, private bundle executor, multi-builder bidding, or live paper P&L database.
 - The simulator is synthetic. It is not a backtest and does not use historical chain data.
 - Current route scope is two pools and two swaps. Multi-hop/triangular search, locally reconstructed V3 ticks, cross-chain arbitrage, Base/Optimism adapters, and production operations tooling are not implemented.
+
+Dependency audit status (2026-12-19): `npm audit --omit=dev` reports no production vulnerabilities. Full `npm audit` reports 15 transitive development-tool findings (10 low, 4 moderate, 1 high) from the current Hardhat 2 dependency tree. npm’s suggested fix is a breaking upgrade to Hardhat 3; it was not applied because this repository’s local EVM tests and scripts are built on Hardhat 2.
 
 ## Configuration
 
@@ -163,14 +179,20 @@ npm.cmd run compile
 | `src/` | Shared AMM maths, chain adapters, configuration, scanner and simulator. |
 | `packages/core/` | Compatibility package surface for shared engine modules. |
 | `packages/bot/` | Headless event observer and paper-only runtime interfaces. |
-| `packages/desktop/` | Desktop package entry-point boundary; Electron renderer migration is still in progress. |
+| `packages/desktop/` | Desktop package entry-point boundary. |
 | `contracts/` | Solidity executor and local mock contracts. |
 | `scripts/` | CLI, compilation, packaging, deployment and smoke tooling. |
 | `test/` | Unit, integration, wallet bridge and EVM tests. |
 
-## UI redesign status
+## Desktop UI architecture and status
 
-The desktop renderer is currently a plain HTML/CSS/JavaScript Electron renderer. The premium design system, React/Vite/TypeScript migration, local multilingual fonts, full Persian RTL interface, and 3D route visualizations are planned redesign work and are not represented as completed features in this documentation.
+The Electron renderer is built with Vite and checked with TypeScript (`npm run renderer:build`, `npm run renderer:typecheck`). Electron still loads a local file and communicates through the existing narrow preload API; the renderer has no direct network access. CSS tokens define the dark-default and light palettes, typography, spacing, borders, motion, and responsive layouts. Inter, Vazirmatn, and Roboto Mono are bundled locally. Settings persist the theme, language, and 3D quality in renderer preferences; Persian mode currently translates the workspace shell and Routes 3D navigation and enables RTL, while most screen copy remains English.
+
+Routes 3D is lazy-loaded as a separate Three.js chunk. It maps the latest scan’s reported tokens, flash-liquidity source, DEX pools, fees, and liquidity where available; failed or empty scans do not receive placeholder data. The 2D scan table remains the source for exact diagnostics. WebGL failure and the Off quality setting show a text fallback. The contract and transaction behavior are unchanged.
+
+Current measured build output (Vite production build): main JavaScript 77.1 kB, route data adapter 1.4 kB, lazy Three.js route chunk 568.0 kB (139.7 kB gzip), CSS 37.1 kB (8.6 kB gzip), plus local font files. The route module loads only when Routes 3D is opened. Startup time, Electron process memory during scanning, and 3D frame rate have not yet been measured, so no FPS or memory target is claimed. Screenshot capture at 1366×768 and 1920×1080 is supported by the smoke harness via `FLASHLOAN_ARB_SCREENSHOT_SIZE` and `FLASHLOAN_ARB_SHOTS_DIR`.
+
+Intentionally outstanding: a full Persian translation of every screen, reusable component-library/React migration, sortable/virtualized scan tables, chart and price-history screens, the liquidity-depth surface and price-gap heat map, and formal startup/RSS/FPS benchmarks. No realized-P&L or route-history data is fabricated to fill those gaps.
 
 ## License
 

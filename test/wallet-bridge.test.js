@@ -248,6 +248,50 @@ test('open() starts the bridge and hands the tokenised URL to the browser opener
   }
 });
 
+test('bridge URL carries the expected chain id in the fragment only when a network is targeted', async () => {
+  const { bridge, opened } = makeBridge();
+  try {
+    await bridge.ensureStarted();
+    assert.equal(bridge.targetChainId, null);
+    assert.equal(bridge.url, `${bridge.baseUrl}/#token=${bridge.token}`);
+
+    // The chain hint lives in the fragment next to the token (never in the path/query/logs).
+    bridge.targetChainId = 8453; // Base
+    assert.equal(bridge.url, `${bridge.baseUrl}/#token=${bridge.token}&chain=8453`);
+    bridge.targetChainId = 42161; // Arbitrum One
+    assert.equal(bridge.url, `${bridge.baseUrl}/#token=${bridge.token}&chain=42161`);
+    const url = await bridge.open();
+    assert.equal(url, bridge.url);
+    assert.deepEqual(opened, [url]);
+
+    // disconnect() clears the targeted chain as well as the wallet session.
+    bridge.disconnect();
+    assert.equal(bridge.targetChainId, null);
+    assert.equal(bridge.url, `${bridge.baseUrl}/#token=${bridge.token}`);
+    assert.equal(bridge.url.includes('&chain='), false);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge page script knows the supported trade chains and defaults a missing/unknown chain to Sepolia', async () => {
+  const { bridge } = makeBridge();
+  await bridge.ensureStarted();
+  try {
+    const script = await (await fetch(`${bridge.baseUrl}/bridge.js`)).text();
+    for (const id of ['8453', '1', '42161', '11155111']) {
+      assert.ok(script.includes(`${id}:`), `bridge.js must know chain ${id}`);
+    }
+    assert.match(script, /hashParams\.get\('chain'\)/);
+    assert.match(script, /const DEFAULT_CHAIN = CHAINS\[11155111\]/);
+    assert.match(script, /const TARGET = \(Number\.isFinite\(requestedChainId\) && CHAINS\[requestedChainId\]\) \|\| DEFAULT_CHAIN;/);
+    const html = await (await fetch(`${bridge.baseUrl}/`)).text();
+    assert.match(html, /id="target-chain"/);
+  } finally {
+    await bridge.close();
+  }
+});
+
 test('hello/status relay push account, chain and provider into the bridge status', async () => {
   const { bridge } = makeBridge();
   await bridge.ensureStarted();
@@ -403,6 +447,40 @@ test('connect() opens the bridge when needed, requests accounts and switches Met
     assert.equal(status.chainId, 11155111);
     assert.equal(status.browserConnected, true);
     assert.equal(status.pending, false);
+  } finally {
+    await browser.stop();
+  }
+});
+
+test('connect() targets Base when asked and puts the chain hint in the opened bridge URL', async () => {
+  const { bridge, opened } = makeBridge({ pollTimeoutMs: 120 });
+  await bridge.ensureStarted();
+  let chain = '0x1';
+  const browser = attachBrowser(bridge, {
+    eth_requestAccounts: async () => [ACCOUNT],
+    eth_chainId: async () => chain,
+    wallet_switchEthereumChain: async ([arg]) => {
+      chain = arg.chainId;
+      return null;
+    },
+  });
+  try {
+    const res = await bridge.connect({
+      chainId: 8453,
+      chainName: 'Base',
+      nativeSymbol: 'ETH',
+      rpcUrl: 'https://base-rpc.publicnode.com',
+      explorerUrl: 'https://basescan.org/',
+    });
+    assert.deepEqual(res, { account: ACCOUNT, chainId: 8453, accounts: [ACCOUNT] });
+    assert.equal(bridge.targetChainId, 8453);
+    assert.equal(opened.length, 1);
+    assert.ok(opened[0].endsWith(`#token=${bridge.token}&chain=8453`), 'the bridge tab must learn the expected chain (Base) from the URL fragment');
+    assert.equal(opened[0], bridge.url);
+
+    const switchCall = browser.seen.find((r) => r.method === 'wallet_switchEthereumChain');
+    assert.deepEqual(switchCall.params, [{ chainId: '0x2105' }], 'Base chain id 8453 must be sent as 0x2105');
+    assert.equal(bridge.getStatus().chainId, 8453);
   } finally {
     await browser.stop();
   }

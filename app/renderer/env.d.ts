@@ -22,6 +22,12 @@ interface RendererApi {
   cancelScan(scanId: string): Promise<Record<string, unknown>>;
   onScanProgress(callback: (data: unknown) => void): () => void;
   realDryRun(options: Record<string, unknown>): Promise<Record<string, unknown>>;
+  realWatchStart(options: Record<string, unknown>): Promise<Record<string, unknown>>;
+  realWatchStop(): Promise<Record<string, unknown>>;
+  realWatchStatus(): Promise<Record<string, unknown>>;
+  onWatchEvent(callback: (data: unknown) => void): () => void;
+  realLiqScan(options: Record<string, unknown>): Promise<Record<string, unknown>>;
+  onLiqProgress(callback: (data: unknown) => void): () => void;
 }
 
 declare global {

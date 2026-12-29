@@ -86,6 +86,88 @@ test('state file: saves atomically and filters invalid entries on load', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('per-network state files: live networks use live-<id>.json, Sepolia keeps testnet-sepolia.json', () => {
+  const dir = tempDir();
+  try {
+    // Defaults stay on Sepolia for backward compatibility.
+    assert.equal(testnet.stateFile(dir), path.join(dir, 'testnet-sepolia.json'));
+    assert.equal(testnet.testnetNetwork().id, 'sepolia');
+    assert.equal(testnet.stateFile(dir, 'sepolia'), path.join(dir, 'testnet-sepolia.json'));
+    assert.equal(testnet.stateFile(dir, 'base'), path.join(dir, 'live-base.json'));
+    assert.equal(testnet.stateFile(dir, 'ethereum'), path.join(dir, 'live-ethereum.json'));
+    assert.equal(testnet.stateFile(dir, 'arbitrum'), path.join(dir, 'live-arbitrum.json'));
+    assert.equal(testnet.testnetNetwork('base').chainId, 8453);
+    assert.throws(() => testnet.stateFile(dir, 'unknown-chain'), /Unknown network/);
+
+    // Each network's state is stored and loaded independently.
+    testnet.saveState(dir, { contractAddress: CONTRACT, history: [{ id: 'base-deploy', type: 'deploy', status: 'success' }] }, 'base');
+    testnet.saveState(dir, { contractAddress: null, history: [{ id: 'eth-deploy', type: 'deploy', status: 'success' }] }, 'ethereum');
+    testnet.saveState(dir, { contractAddress: null, history: [{ id: 'sepolia-mint', type: 'faucet', status: 'success' }] });
+    testnet.saveState(dir, { contractAddress: null, history: [] }, 'arbitrum');
+
+    assert.ok(fs.existsSync(path.join(dir, 'live-base.json')));
+    assert.ok(fs.existsSync(path.join(dir, 'live-ethereum.json')));
+    assert.ok(fs.existsSync(path.join(dir, 'live-arbitrum.json')));
+    assert.ok(fs.existsSync(path.join(dir, 'testnet-sepolia.json')));
+
+    const base = testnet.loadState(dir, 'base');
+    assert.equal(base.file, path.join(dir, 'live-base.json'));
+    assert.equal(base.existed, true);
+    assert.equal(base.state.contractAddress, CONTRACT);
+    assert.deepEqual(base.state.history.map((h) => h.id), ['base-deploy']);
+
+    const eth = testnet.loadState(dir, 'ethereum');
+    assert.equal(eth.state.contractAddress, null);
+    assert.deepEqual(eth.state.history.map((h) => h.id), ['eth-deploy']);
+
+    const sepolia = testnet.loadState(dir, 'sepolia');
+    assert.deepEqual(sepolia.state.history.map((h) => h.id), ['sepolia-mint']);
+
+    // A network with no history for another network's entries never sees them.
+    const arb = testnet.loadState(dir, 'arbitrum');
+    assert.equal(arb.existed, true);
+    assert.deepEqual(arb.state.history, []);
+
+    // Saving Base again never touches the Sepolia file.
+    testnet.saveState(dir, { contractAddress: CONTRACT, history: [] }, 'base');
+    assert.deepEqual(testnet.loadState(dir, 'sepolia').state.history.map((h) => h.id), ['sepolia-mint']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('formatHistoryEntry uses the selected network explorer and P&L is computed per network', () => {
+  const BASE = getNetwork('base');
+  const base = { account: ADDR, network: 'base', at: '2026-01-02T12:34:56.000Z' };
+  const deploy = testnet.formatHistoryEntry(BASE, { ...base, id: 'd', type: 'deploy', status: 'success', txHash: TX1, contractAddress: CONTRACT, feeRaw: fee(21) });
+  assert.equal(deploy.explorerUrl, `${BASE.explorerTx}${TX1}`);
+  assert.match(deploy.explorerUrl, /^https:\/\/basescan\.org\/tx\/0x/);
+
+  const exec = testnet.formatHistoryEntry(BASE, {
+    ...base,
+    id: 'a',
+    type: 'execute',
+    status: 'success',
+    txHash: TX2,
+    pair: 'WETH/USDC',
+    asset: 'USDC',
+    assetDecimals: 6,
+    amountHuman: '1000',
+    route: { first: 'Uniswap V2', second: 'SushiSwap' },
+    direction: 'Y',
+    profitRaw: '2500000',
+    feeRaw: fee(42),
+  });
+  assert.equal(exec.profitHuman, '2.5');
+  assert.equal(exec.explorerUrl, `${BASE.explorerTx}${TX2}`);
+
+  // P&L helpers accept a live network object and report its native gas symbol.
+  const pnl = testnet.computePnl(BASE, [{ id: 'a', type: 'execute', status: 'success', asset: 'USDC', assetDecimals: 6, profitRaw: '2500000', feeRaw: fee(42) }]);
+  assert.equal(pnl.primary.symbol, 'USDC');
+  assert.equal(pnl.primary.totalHuman, '2.5');
+  assert.equal(pnl.gasSpent.symbol, BASE.nativeSymbol);
+});
+
 test('newId produces unique ids with the requested prefix', () => {
   const ids = new Set(Array.from({ length: 50 }, () => testnet.newId('arb')));
   assert.equal(ids.size, 50);

@@ -73,6 +73,8 @@ const BALANCER_COLLECTOR_ABI = [
 const SYMBOL_ALIASES = {
   polygon: { USDT: ['USDT0', 'USDT'] },
   arbitrum: { USDT: ['USD₮0', 'USDT'] },
+  // PancakeSwap's CAKE token returns mixed-case symbol() "Cake" on BSC.
+  bsc: { CAKE: ['Cake'] },
 };
 
 function forkRpcFor(net) {
@@ -155,12 +157,17 @@ for (const [networkId, net] of Object.entries(NETWORKS)) {
         const premium = asBigInt(await pool.FLASHLOAN_PREMIUM_TOTAL());
         assert.equal(premium, BigInt(net.aave.premiumBps), 'live Aave flash premium must match config');
 
+        // Only tokens used in a configured pair can be selected as the flash-loan asset, so only
+        // those must be usable Aave reserves. Unused entries (e.g. BSC BUSD, which Aave V3 has
+        // deactivated) keep their symbol/decimals check but are not required to be borrowable.
+        const pairSymbols = new Set(net.pairs.flat());
         for (const [symbol, token] of Object.entries(net.tokens)) {
           const erc20 = new ethers.Contract(token.address, ERC20_ABI, provider);
           const [onchainSymbol, decimals] = await Promise.all([erc20.symbol(), erc20.decimals()]);
           assert.equal(Number(decimals), token.decimals, `${networkId}/${symbol}: decimals mismatch`);
           const allowedSymbols = [symbol, ...((SYMBOL_ALIASES[networkId] || {})[symbol] || [])];
           assert.ok(allowedSymbols.includes(onchainSymbol), `${networkId}/${symbol}: symbol ${onchainSymbol} mismatch`);
+          if (!pairSymbols.has(symbol)) continue;
 
           const configWord = await pool.getConfiguration(token.address);
           const cfg = typeof configWord === 'bigint' ? configWord : BigInt(configWord.data ?? configWord[0]);
@@ -359,10 +366,27 @@ for (const [networkId, net] of Object.entries(NETWORKS)) {
         const deadline = BigInt(latest.timestamp + 3600);
 
         for (const dex of enabledDexes(net)) {
-          const reserves = await liveReserves(provider, dex.factory, baseToken, quoteToken);
-          const amountIn = reserves.reserveX / 100000n > 0n ? reserves.reserveX / 100000n : reserves.reserveX / 1000n;
-          assert.ok(amountIn > 0n, `${networkId}/${dex.id}: cannot pick swap amount`);
-          const expectedOut = getAmountOut(amountIn, reserves.reserveX, reserves.reserveY, dex.feeBps);
+          // Pick the first wrapped-native pair whose tiny test trade has a non-zero quote. Dust
+          // pools (e.g. Polygon ApeSwap WPOL/USDC, ~0.7 WPOL) round to zero even at 1/100000 of
+          // reserves; the scanner filters them by minPoolLiquidityUsd, and the router rejects a
+          // zero-output swap.
+          let chosen = null;
+          for (const [bSym, qSym] of net.pairs) {
+            if (bSym !== wrappedSymbol) continue;
+            const bTok = net.tokens[bSym];
+            const qTok = net.tokens[qSym];
+            const reserves = await liveReserves(provider, dex.factory, bTok, qTok);
+            const amountIn = reserves.reserveX / 100000n > 0n ? reserves.reserveX / 100000n : reserves.reserveX / 1000n;
+            assert.ok(amountIn > 0n, `${networkId}/${dex.id}: cannot pick swap amount`);
+            const expectedOut = getAmountOut(amountIn, reserves.reserveX, reserves.reserveY, dex.feeBps);
+            if (expectedOut > 0n) {
+              chosen = { bSym, qSym, bTok, qTok, reserves, amountIn, expectedOut };
+              break;
+            }
+          }
+          assert.ok(chosen, `${networkId}/${dex.id}: no wrapped-native pair produces a non-zero V2 quote`);
+          const { bSym, qSym, bTok, qTok, amountIn, expectedOut } = chosen;
+          const dexQuote = new ethers.Contract(qTok.address, ERC20_ABI, wallet);
 
           const nativeBefore = await provider.getBalance(wallet.address);
           assert.ok(nativeBefore > amountIn, 'test wallet needs native for wrapping');
@@ -374,25 +398,25 @@ for (const [networkId, net] of Object.entries(NETWORKS)) {
             ],
             wallet
           );
-          const quoteBefore = await quote.balanceOf(wallet.address);
-          const approveTx = await new ethers.Contract(baseToken.address, WETH_ABI, wallet).approve(dex.router, amountIn);
+          const quoteBefore = await dexQuote.balanceOf(wallet.address);
+          const approveTx = await new ethers.Contract(bTok.address, WETH_ABI, wallet).approve(dex.router, amountIn);
           await approveTx.wait();
           const swapTx = await router.swapExactTokensForTokens(
             amountIn,
             0n,
-            [baseToken.address, quoteToken.address],
+            [bTok.address, qTok.address],
             wallet.address,
             deadline,
             { gasLimit: 1500000n }
           );
           const receipt = await swapTx.wait();
           assert.equal(receipt.status, 1, `${networkId}/${dex.id}: swap reverted`);
-          const quoteAfter = await quote.balanceOf(wallet.address);
+          const quoteAfter = await dexQuote.balanceOf(wallet.address);
           const actualOut = quoteAfter - quoteBefore;
           const diff = actualOut >= expectedOut ? actualOut - expectedOut : expectedOut - actualOut;
           assert.ok(
             diff <= 1n,
-            `${networkId}/${dex.id} (${baseSym}/${quoteSym}): actual ${actualOut} vs getAmountOut ${expectedOut} (diff ${diff} wei)`
+            `${networkId}/${dex.id} (${bSym}/${qSym}): actual ${actualOut} vs getAmountOut ${expectedOut} (diff ${diff} wei)`
           );
         }
 

@@ -9,8 +9,52 @@
  */
 
 (function () {
-  const SEPOLIA = { chainId: '0xaa36a7', chainName: 'Sepolia', nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 } };
-  const token = new URLSearchParams(String(window.location.hash || '').replace(/^#/, '')).get('token') || '';
+  // Supported trading networks. The bridge page is opened with a `#token=...&chain=<id>` fragment; the
+  // chain entry tells it which network the desktop app is about to transact on. Without `chain` (or with an
+  // unknown id) the page keeps its historical Sepolia default so old links keep working.
+  const CHAINS = {
+    8453: {
+      id: 8453,
+      chainId: '0x2105',
+      chainName: 'Base',
+      short: 'Base',
+      nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+      rpcUrls: ['https://base-rpc.publicnode.com'],
+      blockExplorerUrls: ['https://basescan.org'],
+    },
+    1: {
+      id: 1,
+      chainId: '0x1',
+      chainName: 'Ethereum',
+      short: 'Ethereum',
+      nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+      rpcUrls: ['https://ethereum-rpc.publicnode.com'],
+      blockExplorerUrls: ['https://etherscan.io'],
+    },
+    42161: {
+      id: 42161,
+      chainId: '0xa4b1',
+      chainName: 'Arbitrum One',
+      short: 'Arbitrum One',
+      nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+      rpcUrls: ['https://arbitrum-one-rpc.publicnode.com'],
+      blockExplorerUrls: ['https://arbiscan.io'],
+    },
+    11155111: {
+      id: 11155111,
+      chainId: '0xaa36a7',
+      chainName: 'Sepolia',
+      short: 'Sepolia',
+      nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+      rpcUrls: ['https://ethereum-sepolia-rpc.publicnode.com'],
+      blockExplorerUrls: ['https://sepolia.etherscan.io'],
+    },
+  };
+  const DEFAULT_CHAIN = CHAINS[11155111];
+  const hashParams = new URLSearchParams(String(window.location.hash || '').replace(/^#/, ''));
+  const token = hashParams.get('token') || '';
+  const requestedChainId = Number(hashParams.get('chain'));
+  const TARGET = (Number.isFinite(requestedChainId) && CHAINS[requestedChainId]) || DEFAULT_CHAIN;
   const headers = { 'content-type': 'application/json', 'x-bridge-token': token };
 
   const $ = (id) => document.getElementById(id);
@@ -33,9 +77,20 @@
 
   function chainLabel(chainId) {
     if (!chainId) return '\u2014';
-    if (chainId === 11155111) return 'Sepolia (11155111)';
-    if (chainId === 1) return 'Ethereum mainnet (1)';
+    const known = CHAINS[Number(chainId)];
+    if (known) return `${known.chainName} (${known.id})`;
     return `Chain ${chainId}`;
+  }
+
+  /** Resolves a chain name from a hex chain id (e.g. from wallet_switchEthereumChain params). */
+  function chainShortFromHex(hex) {
+    try {
+      const id = Number(BigInt(hex));
+      if (CHAINS[id]) return CHAINS[id].short;
+    } catch {
+      // fall through to the target network name
+    }
+    return TARGET.short;
   }
 
   function setPill(text, kind) {
@@ -50,6 +105,7 @@
     $('account').textContent = state.account ? truncateMiddle(state.account, 12, 10) : 'Not connected';
     $('account').title = state.account || '';
     $('chain').textContent = chainLabel(state.chainId);
+    if ($('target-chain')) $('target-chain').textContent = chainLabel(TARGET.id);
 
     $('fatal').hidden = !state.fatal;
     if (state.fatal) $('fatal').textContent = state.fatal;
@@ -60,15 +116,17 @@
       $('switch-btn').disabled = true;
       return;
     }
-    const ready = Boolean(state.eth && state.account && state.chainId === 11155111);
+    const onTarget = state.chainId === TARGET.id;
+    const ready = Boolean(state.eth && state.account && onTarget);
     if (!state.eth) setPill('No wallet found', 'bad');
     else if (!state.account) setPill('Wallet detected \u2014 click Connect', 'warn');
-    else if (state.chainId !== 11155111) setPill('Switch to Sepolia', 'warn');
-    else setPill('Ready \u2014 connected to Sepolia', 'ok');
+    else if (!onTarget) setPill(`Switch to ${TARGET.short}`, 'warn');
+    else setPill(`Ready \u2014 connected to ${TARGET.short}`, 'ok');
 
     $('connect-btn').disabled = !state.eth || state.busy;
     $('connect-btn').textContent = state.account ? 'Re-connect / switch account' : 'Connect MetaMask';
-    $('switch-btn').disabled = !state.eth || state.busy || state.chainId === 11155111;
+    $('switch-btn').disabled = !state.eth || state.busy || onTarget;
+    $('switch-btn').textContent = `Switch to ${TARGET.short}`;
     $('provider-line').textContent = state.eth
       ? `${provName || 'Injected wallet'} is available in this browser. The desktop app will ask it to sign transactions; you approve each one in the wallet popup.`
       : 'No EVM wallet was found in this browser. Install the MetaMask extension, unlock it, then click "Re-detect wallet".';
@@ -163,9 +221,9 @@
       case 'eth_accounts':
         return 'Reading wallet state\u2026';
       case 'wallet_switchEthereumChain':
-        return 'Waiting for you in MetaMask: switch to Sepolia';
+        return `Waiting for you in MetaMask: switch to ${chainShortFromHex(req.params && req.params[0] && req.params[0].chainId)}`;
       case 'wallet_addEthereumChain':
-        return 'Waiting for you in MetaMask: add Sepolia';
+        return `Waiting for you in MetaMask: add ${chainShortFromHex(req.params && req.params[0] && req.params[0].chainId)}`;
       case 'eth_sendTransaction':
         return 'Waiting for you in MetaMask: review and confirm the transaction';
       default:
@@ -291,14 +349,18 @@
     state.busy = true;
     render();
     try {
+      const descriptor = {
+        chainId: TARGET.chainId,
+        chainName: TARGET.chainName,
+        nativeCurrency: TARGET.nativeCurrency,
+        rpcUrls: TARGET.rpcUrls.slice(),
+        blockExplorerUrls: TARGET.blockExplorerUrls.slice(),
+      };
       try {
-        await state.eth.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: SEPOLIA.chainId }] });
+        await state.eth.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: descriptor.chainId }] });
       } catch (err) {
         if (Number(err && err.code) === 4902) {
-          await state.eth.request({
-            method: 'wallet_addEthereumChain',
-            params: [{ ...SEPOLIA, rpcUrls: ['https://ethereum-sepolia-rpc.publicnode.com'], blockExplorerUrls: ['https://sepolia.etherscan.io'] }],
-          });
+          await state.eth.request({ method: 'wallet_addEthereumChain', params: [descriptor] });
         } else {
           throw err;
         }

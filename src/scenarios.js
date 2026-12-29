@@ -76,6 +76,22 @@ const DEFAULT_SCENARIOS = {
       { name: 'Camelot', feeBps: 30, reserveX: '1000', reserveY: '3150000' },
     ],
   },
+  base: {
+    name: 'base-weth-usdc',
+    tokenX: 'WETH',
+    tokenY: 'USDC',
+    priceXUsd: 1500,
+    priceYUsd: 1,
+    nativeUsd: 1500,
+    gasPriceGwei: 0.1,
+    gasUnits: 450000,
+    maxFlash: '200',
+    paperNative: '10',
+    pools: [
+      { name: 'Uniswap V2', feeBps: 30, reserveX: '1000', reserveY: '1500000' },
+      { name: 'PancakeSwap V3', feeBps: 5, reserveX: '1000', reserveY: '1575000' },
+    ],
+  },
   // Only used by the CLI simulator (the desktop app's Testnet mode reads live Sepolia chain state).
   sepolia: {
     name: 'sepolia-weth-usdc',

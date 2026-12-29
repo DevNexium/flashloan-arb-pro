@@ -20,9 +20,11 @@
     "simulate": "node scripts/cli.js simulate",
     "scan": "node scripts/cli.js real scan",
     "benchmark:scan": "node scripts/benchmark-scan.js",
+    "benchmark:ui": "vite build && node scripts/measure-ui.js",
+    "test:ui": "node --test test/ui-workspaces.test.js test/routes-data.test.js",
     "bot": "node scripts/cli.js bot",
-    "test": "node --test test/amm.test.js test/simulator.test.js test/config.test.js test/contract.test.js test/app.test.js test/testnet.test.js test/wallet-bridge.test.js test/bot.test.js test/routes-data.test.js",
-    "test:unit": "node --test test/amm.test.js test/simulator.test.js test/config.test.js test/app.test.js test/testnet.test.js test/wallet-bridge.test.js test/bot.test.js",
+    "test": "node --test test/amm.test.js test/routes.test.js test/watcher.test.js test/liquidations.test.js test/simulator.test.js test/sniper.test.js test/config.test.js test/contract.test.js test/app.test.js test/testnet.test.js test/wallet-bridge.test.js test/bot.test.js test/routes-data.test.js test/ui-workspaces.test.js",
+    "test:unit": "node --test test/amm.test.js test/routes.test.js test/watcher.test.js test/liquidations.test.js test/simulator.test.js test/sniper.test.js test/config.test.js test/app.test.js test/testnet.test.js test/wallet-bridge.test.js test/bot.test.js",
     "test:evm": "node --test test/contract.test.js",
     "test:fork": "node --test test/fork/fork.test.js",
     "deploy": "node scripts/deploy.js"

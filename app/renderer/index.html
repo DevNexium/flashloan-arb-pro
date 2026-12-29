@@ -21,16 +21,26 @@
           <div class="side-label">Workspace</div>
           <div class="mode-switch" id="mode-switch" role="group" aria-label="Workspace">
             <button type="button" class="mode-btn" data-mode="testnet" aria-pressed="false">
-              <span class="mode-title">Testnet</span>
-              <span class="mode-sub">Sepolia &middot; real trades via MetaMask</span>
+              <span class="mode-title">Trade</span>
+              <span class="mode-sub">Base &middot; real trades via MetaMask</span>
             </button>
             <button type="button" class="mode-btn" data-mode="scan" aria-pressed="false">
               <span class="mode-title">Live scan</span>
               <span class="mode-sub">Mainnet &amp; L2s &middot; read-only</span>
             </button>
+            <button type="button" class="mode-btn" data-mode="sniper" aria-pressed="false">
+              <span class="mode-title">Sniper</span>
+              <span class="mode-sub">Net-positive watch &middot; manual staging</span>
+            </button>
             <button type="button" class="mode-btn" data-mode="routes3d" aria-pressed="false">
               <span class="mode-title">Routes 3D</span>
               <span class="mode-sub">Explore the latest scan data</span>
+            </button>
+            <button type="button" class="mode-btn" data-mode="activity" aria-pressed="false">
+              <span class="mode-title">Activity</span><span class="mode-sub">Transaction history</span>
+            </button>
+            <button type="button" class="mode-btn" data-mode="wallet" aria-pressed="false">
+              <span class="mode-title">Wallet</span><span class="mode-sub">Account and balances</span>
             </button>
           </div>
         </div>
@@ -42,7 +52,7 @@
         </div>
 
         <div class="side-group" id="testnet-side-group">
-          <div class="side-label">Testnet</div>
+          <div class="side-label">Trade network</div>
           <div class="net-meta" id="testnet-meta"></div>
         </div>
 
@@ -64,7 +74,7 @@
       <main class="main">
         <header class="topbar">
           <div class="topbar-left">
-            <h1 id="view-title">Testnet</h1>
+            <h1 id="view-title">Trade</h1>
             <p id="view-subtitle" class="muted"></p>
           </div>
           <div class="topbar-right">
@@ -73,7 +83,7 @@
               <div class="wallet-mark" aria-hidden="true">M</div>
               <div class="wallet-text">
                 <div class="wallet-label" id="wallet-label">MetaMask not connected</div>
-                <div class="wallet-sub" id="wallet-sub">Sepolia Testnet &middot; chain 11155111</div>
+                <div class="wallet-sub" id="wallet-sub">Base &middot; chain 8453</div>
               </div>
               <button type="button" class="btn btn-mm btn-sm" id="wallet-connect-btn">Connect MetaMask</button>
               <button type="button" class="btn btn-ghost btn-sm" id="wallet-forget-btn" hidden>Forget</button>
@@ -84,14 +94,20 @@
 
         <div id="toast" class="toast" role="alert" hidden></div>
 
-        <!-- ============================== TESTNET VIEW ============================== -->
+        <!-- ============================== TRADE VIEW ============================== -->
         <section id="testnet-view" class="view" hidden>
+          <div class="card trade-network-bar" id="trade-network-bar">
+            <label class="field field-sm" for="trade-network">
+              <span>Trade network</span>
+              <select id="trade-network" class="select" aria-label="Trade network"></select>
+            </label>
+            <div class="fineprint" id="trade-network-note"></div>
+          </div>
+
           <div class="notice notice-blue" id="testnet-banner">
             <div class="notice-body">
-              <strong>Sepolia testnet &mdash; real blockchain, real transactions, no real money.</strong>
-              Balances, pool reserves and receipts are read live from the Sepolia chain. Trades are signed by your own
-              MetaMask through a local wallet bridge; this app never sees your private key or seed phrase. Mainnet
-              broadcasting stays in the guarded CLI (<code>real run --execute</code>).
+              <strong id="testnet-banner-title">Base mainnet &mdash; real blockchain, real funds, real risk.</strong>
+              <span id="testnet-banner-text">Balances, pool reserves and receipts are read live from Base. Trades are signed one at a time by your own MetaMask through a local wallet bridge; this app never sees your private key or seed phrase.</span>
             </div>
             <div class="notice-links" id="testnet-links"></div>
           </div>
@@ -101,7 +117,7 @@
             <div class="onboard-grid">
               <div>
                 <div class="eyebrow">Get started</div>
-                <h2 class="onboard-title">Trade real flash loans on Sepolia testnet</h2>
+                <h2 class="onboard-title" id="onboard-title">Trade real flash loans on Base</h2>
                 <p class="onboard-text">
                   Connect MetaMask to read your balances, deploy the arbitrage contract and execute flash-loan trades
                   on-chain. Step 1 opens a small <b>wallet bridge</b> tab in your default browser; keep it open while
@@ -122,14 +138,14 @@
                   <span class="step-n">1</span>
                   <div>
                     <b>Connect your wallet</b>
-                    <span>The bridge tab asks MetaMask for your account and switches it to Sepolia (chain 11155111).</span>
+                    <span id="onboard-step1-text">The bridge tab asks MetaMask for your account and switches it to Base (chain 8453).</span>
                   </div>
                 </li>
                 <li>
                   <span class="step-n">2</span>
                   <div>
-                    <b>Get test ETH and tokens</b>
-                    <span>Sepolia ETH pays gas. Test USDC, USDT, DAI and LINK come from the Aave faucet; WETH is wrapped from test ETH.</span>
+                    <b id="onboard-step2-title">Fund your wallet with ETH</b>
+                    <span id="onboard-step2-text">ETH pays gas and is wrapped into WETH when you need it. The tokens you trade must already be in your wallet.</span>
                   </div>
                 </li>
                 <li>
@@ -145,8 +161,8 @@
 
           <div class="notice notice-amber" id="funding-notice" hidden>
             <div class="notice-body">
-              <strong>Your wallet has no Sepolia ETH for gas.</strong>
-              Claim free test ETH from a faucet, then press Refresh. Gas on Sepolia costs a fraction of a cent in test ETH.
+              <strong id="funding-title">Your wallet has no ETH for gas.</strong>
+              <span id="funding-text">Send ETH to this account on Base, then press Refresh. Every transaction costs real gas, including failed or reverted ones.</span>
             </div>
             <div class="notice-links" id="funding-links"></div>
           </div>
@@ -192,33 +208,33 @@
             <div class="card" id="balances-card">
               <div class="card-head">
                 <div>
-                  <div class="card-title">Balances &amp; testnet faucet</div>
-                  <div class="card-sub" id="balances-sub">Live Sepolia balances for your MetaMask account.</div>
+                  <div class="card-title" id="balances-title">Balances</div>
+                  <div class="card-sub" id="balances-sub">Live Base balances for your MetaMask account.</div>
                 </div>
                 <button type="button" class="btn btn-ghost btn-mini" id="refresh-btn">Refresh</button>
               </div>
-              <div id="balances-empty" class="empty">Connect MetaMask to load your Sepolia balances and faucet actions.</div>
+              <div id="balances-empty" class="empty">Connect MetaMask to load your Base balances.</div>
               <div class="table-wrap" id="balances-wrap" hidden>
                 <table class="table balances-table">
                   <thead>
                     <tr>
                       <th>Asset</th>
                       <th class="num">Balance</th>
-                      <th class="num">Faucet</th>
+                      <th class="num" id="balances-col-faucet">Faucet</th>
                     </tr>
                   </thead>
                   <tbody id="balances-body"></tbody>
                 </table>
               </div>
               <div class="wrap-box" id="wrap-box" hidden>
-                <div class="wrap-title">Wrap Sepolia ETH &rarr; WETH</div>
-                <div class="wrap-sub">
-                  WETH is the asset Aave flash-loans and the DEX pools trade against. WETH cannot be minted from the
-                  faucet &mdash; wrap test ETH instead.
+                <div class="wrap-title" id="wrap-title">Wrap ETH &rarr; WETH</div>
+                <div class="wrap-sub" id="wrap-sub">
+                  WETH is the asset Aave flash-loans and the DEX pools trade against on this network. Wrap some of your
+                  native ETH into WETH in one MetaMask transaction.
                 </div>
                 <div class="wrap-row">
                   <label class="field field-sm">
-                    <span>Amount (ETH)</span>
+                    <span id="wrap-amount-label">Amount (ETH)</span>
                     <input id="wrap-amount" type="text" inputmode="decimal" placeholder="0.05" />
                   </label>
                   <button type="button" class="btn btn-primary" id="wrap-btn">Wrap ETH</button>
@@ -230,13 +246,13 @@
               <div class="card-head">
                 <div>
                   <div class="card-title">FlashLoanArbitrage contract</div>
-                  <div class="card-sub" id="contract-sub">Deployed on Sepolia and owned by your MetaMask account.</div>
+                  <div class="card-sub" id="contract-sub">Deployed on Base and owned by your MetaMask account.</div>
                 </div>
                 <span class="badge badge-slate" id="contract-badge">Not deployed</span>
               </div>
               <div id="contract-empty" class="empty">
-                No contract deployed yet. The constructor receives the Aave PoolAddressesProvider; the deployer becomes
-                the owner allowed to call <code>executeArbitrage</code>.
+                No contract deployed yet. The constructor receives the Aave PoolAddressesProvider and whitelists the
+                enabled DEX routers; the deployer becomes the owner allowed to call <code>executeArbitrage</code>.
               </div>
               <dl class="kv" id="contract-kv" hidden></dl>
               <div class="contract-actions">
@@ -244,8 +260,8 @@
                 <button type="button" class="btn btn-ghost" id="contract-explorer-btn" hidden>View on explorer</button>
               </div>
               <div class="fineprint" id="contract-note">
-                Deploying sends one MetaMask transaction (contract creation) on Sepolia. You need a small amount of test
-                ETH for gas. The deployment is verified on-chain (code, owner and Aave Pool) before it is saved.
+                Deploying sends one MetaMask transaction (contract creation) on Base. You need a small amount of ETH for
+                gas. The deployment is verified on-chain (code, owner, Aave Pool and router whitelist) before it is saved.
               </div>
             </div>
           </div>
@@ -254,9 +270,9 @@
           <div class="card" id="arb-card">
             <div class="card-head">
               <div>
-                <div class="card-title">Flash-loan arbitrage ticket &mdash; Sepolia</div>
+                <div class="card-title" id="arb-title">Flash-loan arbitrage ticket &mdash; Base</div>
                 <div class="card-sub">
-                  Finds the best size across the Uniswap V2 and SushiSwap pools, then simulates
+                  Finds the best size across the enabled DEX venues, then simulates
                   <code>executeArbitrage</code> with <code>eth_call</code>. Nothing is sent until you press
                   &ldquo;Execute via MetaMask&rdquo; and confirm in the wallet.
                 </div>
@@ -310,7 +326,7 @@
             <div class="card-head">
               <div>
                 <div class="card-title">On-chain activity</div>
-                <div class="card-sub" id="history-sub">Every transaction this app asked MetaMask to sign on Sepolia, with its receipt.</div>
+                <div class="card-sub" id="history-sub">Every transaction this app asked MetaMask to sign on Base, with its receipt.</div>
               </div>
               <div class="mini-stats" id="history-stats"></div>
             </div>
@@ -331,22 +347,21 @@
               </table>
             </div>
             <div id="history-empty" class="empty">
-              No on-chain activity yet. Connect MetaMask, mint test tokens or deploy the contract &mdash; every
-              transaction will be listed here with its receipt, realised P&amp;L and explorer link.
+              No on-chain activity yet. Connect MetaMask and deploy the contract &mdash; every transaction will be
+              listed here with its receipt, realised P&amp;L and explorer link.
             </div>
           </div>
 
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">How testnet mode works</div>
+                <div class="card-title" id="help-title">How trading works</div>
               </div>
             </div>
             <ul class="help-list">
               <li>
-                <strong>Real chain, test money.</strong> Sepolia is an Ethereum testnet: transactions are really mined
-                and cost real (but worthless) test ETH. Tokens and ETH on Sepolia have no market value; no USD figures
-                are shown anywhere.
+                <strong id="help-item1-title">Real chain, real money.</strong>
+                <span id="help-item1-text">Base is a live mainnet: transactions are really mined and cost real ETH in gas. Failed or reverted transactions still lose gas, and nothing here guarantees a profit.</span>
               </li>
               <li>
                 <strong>Your wallet signs everything.</strong> Electron cannot reach a browser extension directly, so
@@ -366,23 +381,69 @@
                 <code>sweep</code>/<code>sweepNative</code>.
               </li>
               <li>
-                <strong>Mainnet is separate.</strong> Live scan mode is read-only on every configured network. Real
-                mainnet broadcasting is never available from this window &mdash; it requires the CLI with
-                <code>--execute</code>, <code>CONFIRM_REAL=yes</code>, <code>PRIVATE_KEY</code> and
-                <code>CONTRACT_ADDRESS</code>.
+                <strong>Guarded execution, not a guarantee.</strong>
+                <span id="help-item5-text">This workspace can deploy and execute on Base, Ethereum and Arbitrum One only; BSC and Polygon stay read-only in Live scan. Every transaction needs your explicit MetaMask confirmation, and the contract is unaudited and owner-gated.</span>
               </li>
             </ul>
           </div>
         </section>
 
+        <section id="activity-view" class="view workspace-view" hidden>
+          <div class="card workspace-card">
+            <div class="card-head"><div><div class="eyebrow">Activity timeline</div><h2 class="workspace-heading">Recent transactions</h2></div>
+              <button type="button" class="btn btn-ghost" id="activity-export">Export CSV</button></div>
+            <div class="workspace-filters">
+              <label class="field"><span>Search activity</span><input id="activity-search" type="search" placeholder="Search activity" /></label>
+              <label class="field"><span>Status</span><select id="activity-status" class="select">
+                <option value="all">All statuses</option><option value="success">Confirmed</option><option value="pending">Pending</option>
+                <option value="reverted">Reverted</option><option value="failed">Failed</option>
+              </select></label>
+            </div>
+            <div id="activity-timeline" class="activity-timeline" aria-live="polite"></div>
+          </div>
+        </section>
+
+        <section id="wallet-view" class="view workspace-view" hidden>
+          <div class="wallet-overview-grid">
+            <div class="card workspace-card"><div class="eyebrow">Wallet overview</div><h2 class="workspace-heading">Account</h2>
+              <div id="wallet-overview-status" class="badge badge-slate">Disconnected</div>
+              <p id="wallet-overview-address" class="wallet-address mono" dir="ltr">No account connected.</p>
+              <div class="workspace-actions"><button type="button" class="btn btn-ghost" id="wallet-copy-address" disabled>Copy address</button>
+                <button type="button" class="btn btn-primary" id="wallet-go-testnet">Open Trade</button></div>
+              <p id="wallet-overview-network" class="muted"></p>
+            </div>
+            <div class="card workspace-card"><div class="eyebrow">Wallet balance</div><h2 class="workspace-heading">Balances</h2>
+              <div id="wallet-overview-balances" class="wallet-balance-list"></div></div>
+          </div>
+        </section>
+
         <section id="routes3d-view" class="view routes-view" hidden>
+          <div class="visual-tabs" role="tablist" aria-label="Market visualizations">
+            <button type="button" role="tab" id="visual-route-tab" data-visual="route" aria-selected="true" aria-controls="visual-route-panel">Route graph</button>
+            <button type="button" role="tab" id="visual-gap-tab" data-visual="gap" aria-selected="false" aria-controls="visual-market-panel" tabindex="-1">Price gaps</button>
+            <button type="button" role="tab" id="visual-depth-tab" data-visual="depth" aria-selected="false" aria-controls="visual-market-panel" tabindex="-1">Liquidity depth</button>
+          </div>
+          <div id="visual-route-panel" role="tabpanel" aria-labelledby="visual-route-tab">
           <div class="routes-toolbar card">
             <div><div class="eyebrow">Live scan visualization</div><h2 id="routes-pair">No scan available</h2><p class="muted" id="routes-summary">Run a live scan to map discovered pools and liquidity sources.</p></div>
             <button type="button" class="btn btn-ghost" id="routes-reset">Reset view</button>
           </div>
           <div class="routes-layout">
-            <div class="card routes-canvas-card"><div id="routes-canvas" class="routes-canvas" role="img" aria-label="3D visualization of the latest live scan route data"></div><div id="routes-fallback" class="routes-fallback" hidden></div></div>
+            <div class="card routes-canvas-card"><div id="routes-canvas" class="routes-canvas" role="img" aria-label="3D visualization of the latest live scan route data"></div><div id="routes-fallback" class="routes-fallback" hidden></div>
+              <div id="routes-hint" class="scene-hint" hidden><span>Drag to orbit · scroll to zoom · click a node for details</span></div></div>
             <aside class="card routes-details"><div class="card-title">Route details</div><p id="routes-detail" class="muted">Pool and token details from the latest scan appear here.</p><div class="routes-legend"><span><i class="legend-flash"></i>Flash source</span><span><i class="legend-token"></i>Token</span><span><i class="legend-pool"></i>DEX pool</span></div><p class="fineprint">Node size reflects reported liquidity only when available. Values are scan estimates, not executed trades.</p></aside>
+          </div>
+          </div>
+          <div id="visual-market-panel" role="tabpanel" hidden>
+            <div class="card routes-toolbar"><div><div class="eyebrow">Live scan visualization</div><h2 id="market-heading">Price gaps</h2>
+              <p class="muted" id="market-caption"></p></div><button type="button" class="btn btn-ghost" id="market-reset">Reset view</button></div>
+            <label class="field market-pool-picker" id="market-pool-field" hidden><span>Pool</span><select id="market-pool" class="select"></select></label>
+            <div class="routes-layout"><div class="card routes-canvas-card"><div id="market-canvas" class="routes-canvas" role="img" aria-label="Market visualization"></div>
+              <div id="market-fallback" class="routes-fallback" hidden></div>
+              <div id="market-hint" class="scene-hint" hidden><span>Drag to orbit · scroll to zoom · click a mark for details</span></div></div>
+              <aside class="card routes-details"><div class="card-title">Details</div><p id="market-detail" class="muted" aria-live="polite">Select a mark or a table value.</p>
+                <div class="market-scale" id="market-scale"></div><div class="market-legend" id="market-legend"></div></aside></div>
+            <div class="card market-data-card"><div class="card-title">Accessible data table</div><div id="market-data-table" class="table-wrap"></div></div>
           </div>
         </section>
 
@@ -392,7 +453,7 @@
             <div class="notice-body">
               <strong>Read-only.</strong> This workspace scans live on-chain pools and simulates routes locally (including
               <code>eth_call</code> when a contract is configured). It holds no private key and never signs or broadcasts
-              a transaction. Guarded real execution stays in the CLI: <code>real run --execute</code>.
+              a transaction. To deploy and trade with your own MetaMask, open the Trade workspace.
             </div>
           </div>
 
@@ -442,7 +503,7 @@
                 <div class="risk-rule-list">
                   <div class="risk-rule"><span class="risk-dot blue"></span><span>Block-pinned pool snapshot</span></div>
                   <div class="risk-rule"><span class="risk-dot amber"></span><span>V3 quotes capped at 8 concurrent requests</span></div>
-                  <div class="risk-rule"><span class="risk-dot slate"></span><span>Live execution is unavailable in this workspace</span></div>
+                  <div class="risk-rule"><span class="risk-dot slate"></span><span>Read-only workspace &mdash; trading happens only in Trade</span></div>
                 </div>
               </div>
               <div class="resource-strip">
@@ -496,7 +557,17 @@
             <div id="scan-error" class="scan-error" role="alert" hidden></div>
             <div id="scan-meta" class="meta-row" hidden></div>
             <div id="scan-empty" class="empty">No scan yet. Pick the pairs you want and press &ldquo;Scan live pools&rdquo;.</div>
-            <div class="table-wrap" id="scan-table-wrap" hidden>
+            <div class="scan-table-controls" id="scan-table-controls" hidden>
+              <label class="field"><span>Filter pairs</span><input id="scan-table-filter" type="search" placeholder="Filter pairs" /></label>
+              <label class="field"><span>Sort by</span><select id="scan-table-sort" class="select">
+                <option value="original">Original order</option><option value="pair">Pair</option>
+                <option value="gap">Gap, highest first</option><option value="status">Status</option>
+              </select></label>
+              <div class="scan-page-controls"><span id="scan-page-count" class="muted" aria-live="polite"></span>
+                <button type="button" class="btn btn-ghost btn-sm" id="scan-page-prev">Previous</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="scan-page-next">Next</button></div>
+            </div>
+            <div class="table-wrap" id="scan-table-wrap" role="region" aria-label="Scan results" tabindex="0" hidden>
               <table class="table">
                 <thead>
                   <tr>
@@ -515,6 +586,100 @@
               </table>
             </div>
             <div id="scan-legend" class="fineprint" hidden></div>
+          </div>
+
+          <div class="card" id="watch-card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Swap watch &mdash; live DEX events</div>
+                <div class="card-sub">
+                  Streams Swap events from the selected pairs&rsquo; pools over HTTP <code>eth_getLogs</code> polling.
+                  Read-only: nothing is signed or sent. Events can arrive late or be re-read across a short reorg, so
+                  they are deduplicated per transaction and log.
+                </div>
+              </div>
+              <button type="button" class="btn btn-primary" id="watch-btn">Start watching</button>
+            </div>
+            <div id="watch-status" class="meta-row" hidden></div>
+            <div id="watch-error" class="scan-error" role="alert" hidden></div>
+            <div id="watch-empty" class="empty">No watcher running. Press &ldquo;Start watching&rdquo; to stream live swap events for the selected pairs.</div>
+            <div class="table-wrap" id="watch-table-wrap" role="region" aria-label="Live swap feed" tabindex="0" hidden>
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Pair</th>
+                    <th>Venue</th>
+                    <th>Swap</th>
+                    <th class="num">Amount in</th>
+                    <th class="num">Amount out</th>
+                    <th class="num">Block</th>
+                    <th>Tx</th>
+                  </tr>
+                </thead>
+                <tbody id="watch-body"></tbody>
+              </table>
+            </div>
+            <div id="watch-legend" class="fineprint" hidden>
+              Live observations only &mdash; a swap on screen is not an opportunity, an execution, or a profit. The feed
+              stops when you press &ldquo;Stop watching&rdquo;, change network, or after consecutive RPC failures.
+            </div>
+          </div>
+
+          <div class="card" id="liq-card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Liquidation scan &mdash; Aave V3, read-only</div>
+                <div class="card-sub">
+                  Finds accounts below a health factor from Pool activity events (or one account you paste), then
+                  estimates repay&nbsp;&rarr;&nbsp;seize economics from live oracle prices. Read-only: nothing is
+                  signed or sent, and every figure is an estimate &mdash; gas, competition and price movement are not
+                  included.
+                </div>
+              </div>
+              <button type="button" class="btn btn-primary" id="liq-btn">Run scan</button>
+            </div>
+            <div class="form-row">
+              <label class="field field-sm">
+                <span>Account <span class="hint">(optional)</span></span>
+                <input id="liq-user" type="text" placeholder="0x&hellip; &mdash; empty discovers from events" spellcheck="false" />
+              </label>
+              <label class="field field-sm">
+                <span>Min health factor</span>
+                <input id="liq-min-hf" type="text" inputmode="decimal" value="1" />
+              </label>
+              <label class="field field-sm">
+                <span>Window <span class="hint">(blocks)</span></span>
+                <input id="liq-window" type="number" min="1" max="1000000" value="3000" />
+              </label>
+              <label class="field field-sm">
+                <span>Max candidates</span>
+                <input id="liq-max" type="number" min="1" max="1000" value="100" />
+              </label>
+            </div>
+            <div id="liq-status" class="meta-row" hidden></div>
+            <div id="liq-error" class="scan-error" role="alert" hidden></div>
+            <div id="liq-empty" class="empty">No scan yet. Press &ldquo;Run scan&rdquo; to look for underwater Aave V3 positions on the selected network.</div>
+            <div class="table-wrap" id="liq-table-wrap" role="region" aria-label="Liquidation candidates" tabindex="0" hidden>
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Account</th>
+                    <th class="num">Health factor</th>
+                    <th class="num">Collateral</th>
+                    <th class="num">Debt</th>
+                    <th>Best repay &rarr; seize</th>
+                    <th class="num">Est. bonus</th>
+                  </tr>
+                </thead>
+                <tbody id="liq-body"></tbody>
+              </table>
+            </div>
+            <div id="liq-legend" class="fineprint" hidden>
+              Estimates only &mdash; never a guarantee. Figures use Aave oracle prices at the scan block and ignore gas,
+              MEV competition and price movement; a failed or reverted liquidation still costs gas. Isolation mode,
+              siloed borrowing and debt ceilings are not modeled. Nothing here is sent on-chain.
+            </div>
           </div>
 
           <div class="card" id="dry-card">
@@ -578,6 +743,99 @@
               <li><strong>Both directions</strong> are evaluated for every pair: borrowing the base token and borrowing the quote token can give different optimal sizes because of price impact and fee-on-input. The borrow-asset filter only lists tokens that belong to the selected pairs.</li>
               <li>A dusty or zero gap usually means the pools agree after fees &mdash; <em>no edge</em> is the normal result on mainnet.</li>
             </ul>
+          </div>
+        </section>
+
+        <!-- ============================== SNIPER VIEW (read-only detection loop) ============================== -->
+        <section id="sniper-view" class="view" hidden>
+          <div class="notice notice-amber">
+            <div class="notice-body">
+              <strong>Read-only detection loop.</strong> The sniper repeatedly scans the selected network and keeps only
+              routes that are positive <em>after</em> estimated gas. It holds no private key and never signs or sends by
+              itself. A pair opportunity can be staged into the Trade ticket with one click, where you still preview and
+              confirm the transaction in MetaMask. Detected figures are estimates, not guarantees; a failed or reverted
+              transaction still costs gas, and scans are not backtests.
+            </div>
+          </div>
+
+          <div class="card" id="sniper-controls-card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Opportunity sniper &mdash; net-positive after gas</div>
+                <div class="card-sub">
+                  Every cycle runs the live scanner for the selected pairs and reports only rows with an executable route
+                  plan, gas netted in the borrowed token, and net-after-gas profit above your thresholds. The same edge is
+                  held back for 30 seconds after it is reported; repeated scan failures stop the loop.
+                </div>
+              </div>
+              <button type="button" class="btn btn-primary" id="sniper-btn">Start sniper</button>
+            </div>
+            <div class="form-row form-row-top">
+              <div class="field field-grow">
+                <span class="field-head">Pairs</span>
+                <div id="sniper-pairs" class="chip-row"></div>
+              </div>
+              <label class="field field-sm">
+                <span>Borrow asset</span>
+                <select id="sniper-asset" class="select"></select>
+              </label>
+              <label class="field field-sm">
+                <span>Max borrow <span class="hint">(optional)</span></span>
+                <input id="sniper-max" type="text" inputmode="decimal" placeholder="auto" />
+              </label>
+              <label class="field field-sm">
+                <span>Min net after gas <span class="hint">(tokens, optional)</span></span>
+                <input id="sniper-min-net" type="text" inputmode="decimal" placeholder="0" />
+              </label>
+              <label class="field field-sm">
+                <span>Min edge <span class="hint">(bps, optional)</span></span>
+                <input id="sniper-min-bps" type="text" inputmode="decimal" placeholder="0" />
+              </label>
+              <label class="field field-sm">
+                <span>Interval <span class="hint">(seconds)</span></span>
+                <input id="sniper-interval" type="number" min="2" max="600" step="1" value="15" />
+              </label>
+            </div>
+            <div class="fineprint" id="sniper-network-note"></div>
+            <div id="sniper-error" class="scan-error" role="alert" hidden></div>
+            <div id="sniper-status" class="meta-row" hidden></div>
+          </div>
+
+          <div class="card" id="sniper-feed-card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Detected opportunities</div>
+                <div class="card-sub">
+                  Newest first. Only rows that are positive after estimated gas appear here; nothing is executed from this
+                  list. Pair rows on Trade networks can be staged into the Trade ticket; cycle rows are display-only and
+                  can be sent to a read-only dry run in Live scan.
+                </div>
+              </div>
+              <span class="badge badge-slate" id="sniper-feed-count">0 found</span>
+            </div>
+            <div id="sniper-empty" class="empty">Sniper is idle. Choose pairs and press &ldquo;Start sniper&rdquo;.</div>
+            <div class="table-wrap" id="sniper-table-wrap" role="region" aria-label="Sniper opportunities" tabindex="0" hidden>
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Route / pair</th>
+                    <th>Borrow</th>
+                    <th class="num">Profit before gas</th>
+                    <th class="num">Net after gas</th>
+                    <th class="num">Edge</th>
+                    <th class="num">Block</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="sniper-body"></tbody>
+              </table>
+            </div>
+            <div id="sniper-legend" class="fineprint" hidden>
+              Net after gas = pre-gas net profit minus estimated gas, shown only when gas can be priced in the borrowed
+              token. Staging fills the Trade ticket on the matching network; you still run the preview and confirm the
+              transaction in MetaMask, one transaction at a time. Estimates only &mdash; never a guarantee.
+            </div>
           </div>
         </section>
       </main>

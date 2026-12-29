@@ -1,12 +1,13 @@
 'use strict';
 
 /**
- * Sepolia testnet state + accounting helpers for the desktop app.
+ * On-chain trading state + accounting helpers for the desktop app.
  *
  * Everything here is pure / filesystem-only (no RPC, no Electron) so it can be unit-tested in plain Node.
- * The testnet state file stores the deployed contract address and the history of every transaction the user
- * approved in MetaMask (deploy, faucet mints, ETH wraps, arbitrage executions). The P&L shown in the UI is
- * derived only from those on-chain receipts / ArbExecuted events - never from simulated numbers.
+ * Each tradable network keeps its own state file (`testnet-sepolia.json` for Sepolia, `live-<network>.json`
+ * for Base / Ethereum / Arbitrum) holding the deployed contract address and the history of every transaction
+ * the user approved in MetaMask (deploy, faucet mints, ETH wraps, arbitrage executions). The P&L shown in
+ * the UI is derived only from those on-chain receipts / ArbExecuted events - never from simulated numbers.
  */
 
 const fs = require('node:fs');
@@ -19,12 +20,18 @@ const STATE_VERSION = 1;
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 
-function testnetNetwork() {
-  return getNetwork(TESTNET_ID);
+function testnetNetwork(networkId = TESTNET_ID) {
+  return getNetwork(networkId);
 }
 
-function stateFile(stateDir) {
-  return path.join(stateDir, `testnet-${TESTNET_ID}.json`);
+/**
+ * State file for one network. Testnets keep the historical `testnet-<id>.json` name (Sepolia is the
+ * default so existing callers are unchanged); mainnet ("live") networks get `live-<id>.json`.
+ */
+function stateFile(stateDir, networkId = TESTNET_ID) {
+  const network = getNetwork(networkId);
+  const prefix = network.testnet ? 'testnet' : 'live';
+  return path.join(stateDir, `${prefix}-${network.id}.json`);
 }
 
 function _defaultState() {
@@ -37,9 +44,9 @@ function _defaultState() {
   };
 }
 
-/** Loads the saved testnet state; corrupt or missing files fall back to a clean state. */
-function loadState(stateDir) {
-  const file = stateFile(stateDir);
+/** Loads the saved state for one network; corrupt or missing files fall back to a clean state. */
+function loadState(stateDir, networkId = TESTNET_ID) {
+  const file = stateFile(stateDir, networkId);
   const state = _defaultState();
   let existed = false;
   try {
@@ -63,8 +70,8 @@ function loadState(stateDir) {
   return { state, file, existed };
 }
 
-function saveState(stateDir, state) {
-  const file = stateFile(stateDir);
+function saveState(stateDir, state, networkId = TESTNET_ID) {
+  const file = stateFile(stateDir, networkId);
   fs.mkdirSync(stateDir, { recursive: true });
   const next = { ...state, version: STATE_VERSION, updatedAt: new Date().toISOString() };
   const tmp = `${file}.tmp`;

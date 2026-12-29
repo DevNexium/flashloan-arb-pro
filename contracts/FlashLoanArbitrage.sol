@@ -2,22 +2,28 @@
 pragma solidity ^0.8.20;
 
 /// @title FlashLoanArbitrage
-/// @notice Atomic two-DEX arbitrage funded by an Aave V3 simple flash loan or a Balancer V2 Vault
-///         flash loan.
+/// @notice Atomic DEX arbitrage funded by an Aave V3 simple flash loan or a Balancer V2 Vault
+///         flash loan, over a closed cycle of two or more swap legs.
 ///
 /// Flow (all inside one transaction):
 ///   1. Require the flash-loan callback to originate from this contract's own execute call
 ///      (in-flight flag + expected asset/amount/params hash).
 ///   2. Borrow `amount` of `asset` from the selected flash-loan provider (no collateral needed).
-///   3. Swap `asset` -> intermediate token on swap leg 1 (Uniswap V2 style router or
-///      Uniswap V3 SwapRouter02 `exactInputSingle` with an explicit fee tier).
-///   4. Swap only the intermediate tokens received in step 3 -> `asset` on swap leg 2.
-///      Any pre-existing intermediate-token balance stays untouched.
+///   3. Walk the cycle leg by leg: leg 1 swaps `asset` -> token1, leg 2 swaps token1 -> token2,
+///      and so on, each on its own Uniswap V2 style router or Uniswap V3 SwapRouter02
+///      `exactInputSingle` with an explicit fee tier. Only the tokens actually received by a leg
+///      are spent by the next one.
+///   4. The final leg swaps the last intermediate token -> `asset`, closing the cycle. Any
+///      pre-existing token balance stays untouched (each leg measures its own balance delta).
 ///   5. Require each swap leg to deliver a non-zero amount and at least its `amountOutMin`.
 ///   6. Require the contract to hold at least `amount + premium + minProfit` on top of its
 ///      pre-loan balance. If not, the whole transaction reverts (swaps and loan included).
 ///   7. Repay the provider (`amount + premium`), then after the flash loan returns, forward the
 ///      remaining profit to `owner` in the same transaction.
+///
+/// The cycle must be closed (`legs[0].tokenIn == asset`, `legs[last].tokenOut == asset`, and each
+/// leg handing its output to the next) and must not touch `asset` in between, so the borrowed
+/// principal is spent exactly once and the final balance delta is pure profit.
 ///
 /// Aave repayment uses an allowance pulled by the pool after `executeOperation` returns.
 /// Balancer repayment requires transferring `amount + fee` back to the Vault inside
@@ -131,16 +137,26 @@ contract FlashLoanArbitrage is IFlashLoanSimpleReceiver {
         uint256 amountOutMin;
     }
 
-    /// @notice Parameters for a general V2/V3 arbitrage cycle. ABI-encoded into the callback.
+    /// @notice Parameters for a general V2/V3 arbitrage cycle of `legs.length` swap legs.
+    ///         ABI-encoded into the callback.
+    /// @param legs       Ordered swap legs forming a closed cycle: `legs[0].tokenIn` must be the
+    ///                   borrowed asset, every `legs[i].tokenOut` must equal `legs[i+1].tokenIn`,
+    ///                   `legs[last].tokenOut` must be the borrowed asset again, and no earlier leg
+    ///                   may end on the borrowed asset. Length must be 2..MAX_LEGS.
+    /// @param minProfit  Minimum profit in `asset` units required for the tx to succeed.
+    /// @param deadline   Unix timestamp after which the swaps revert.
     struct AdvancedArbParams {
-        SwapLeg leg1;
-        SwapLeg leg2;
+        SwapLeg[] legs;
         uint256 minProfit;
         uint256 deadline;
     }
 
     uint8 public constant SWAP_KIND_V2 = 0;
     uint8 public constant SWAP_KIND_V3 = 1;
+
+    /// @notice Longest cycle the executor will run. Bounds calldata size and gas for a single tx
+    ///         while still covering any realistic multi-DEX route.
+    uint256 public constant MAX_LEGS = 8;
 
     /// @notice Canonical Balancer V2 Vault address (same on Ethereum, BSC, Polygon, Arbitrum, Sepolia).
     ///         Verified on-chain: Vault code, getProtocolFeesCollector(), collector.vault() == Vault.
@@ -399,12 +415,23 @@ contract FlashLoanArbitrage is IFlashLoanSimpleReceiver {
         if (asset == address(0) || amount == 0) revert BadParams();
         if (p.deadline < block.timestamp) revert BadParams();
 
-        _validateSwapLeg(p.leg1);
-        _validateSwapLeg(p.leg2);
-        if (p.leg1.tokenIn != asset) revert BadParams();
-        if (p.leg1.tokenOut == asset) revert BadParams();
-        if (p.leg2.tokenIn != p.leg1.tokenOut) revert BadParams();
-        if (p.leg2.tokenOut != asset) revert BadParams();
+        uint256 len = p.legs.length;
+        if (len < 2 || len > MAX_LEGS) revert BadParams();
+
+        for (uint256 i = 0; i < len; ++i) {
+            _validateSwapLeg(p.legs[i]);
+        }
+
+        if (p.legs[0].tokenIn != asset) revert BadParams();
+        if (p.legs[len - 1].tokenOut != asset) revert BadParams();
+
+        for (uint256 i = 0; i + 1 < len; ++i) {
+            // Each leg must hand its output to the next one, otherwise the cycle is not closed.
+            if (p.legs[i].tokenOut != p.legs[i + 1].tokenIn) revert BadParams();
+            // No intermediate leg may land back on the borrowed asset: that would re-spend the
+            // flash-loan principal mid-cycle and corrupt the closing balance check.
+            if (p.legs[i].tokenOut == asset) revert BadParams();
+        }
     }
 
     /// @dev Validates one swap leg: non-zero endpoints, valid kind/fee, whitelisted router.
@@ -540,11 +567,14 @@ contract FlashLoanArbitrage is IFlashLoanSimpleReceiver {
         );
     }
 
-    /// @dev Runs both swap legs for the `AdvancedArbParams` path.
+    /// @dev Runs every swap leg of the `AdvancedArbParams` cycle, threading each leg's realised
+    ///      output into the next leg's input so only freshly received tokens are ever spent.
     function _runAdvanced(uint256 amount, bytes calldata params) private {
         AdvancedArbParams memory p = abi.decode(params, (AdvancedArbParams));
-        uint256 midReceived = _executeSwapLeg(p.leg1, amount, p.deadline);
-        _executeSwapLeg(p.leg2, midReceived, p.deadline);
+        uint256 current = amount;
+        for (uint256 i = 0; i < p.legs.length; ++i) {
+            current = _executeSwapLeg(p.legs[i], current, p.deadline);
+        }
     }
 
     /// @dev Executes one swap leg and returns only the tokens actually received by this contract.

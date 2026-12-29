@@ -747,8 +747,10 @@ test('router whitelist: owner-only, rejects zero/EOA, and blocks unlisted router
   );
 
   const adv = {
-    leg1: v2Leg(f, { router: f.addrs.b }),
-    leg2: v2Leg(f, { router: f.addrs.a, tokenIn: f.addrs.usdc, tokenOut: f.addrs.weth }),
+    legs: [
+      v2Leg(f, { router: f.addrs.b }),
+      v2Leg(f, { router: f.addrs.a, tokenIn: f.addrs.usdc, tokenOut: f.addrs.weth }),
+    ],
     minProfit: 0n,
     deadline: BigInt((await provider.getBlock('latest')).timestamp + 600),
   };
@@ -764,7 +766,7 @@ test('router whitelist: owner-only, rejects zero/EOA, and blocks unlisted router
   await wait(v3.setReserve(f.addrs.weth, 3000, WETH_RES_B));
   await wait(v3.setReserve(f.addrs.usdc, 3000, USDC_RES_B));
   assert.equal(await f.arb.isRouterAllowed(v3Addr), false);
-  adv.leg1 = v3Leg(v3Addr, f.addrs.weth, f.addrs.usdc, 3000);
+  adv.legs[0] = v3Leg(v3Addr, f.addrs.weth, f.addrs.usdc, 3000);
   await expectRevert(
     () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, plan.amountIn, adv),
     'RouterNotAllowed',
@@ -831,16 +833,23 @@ test('executeArbitrageAdvanced supports V3->V2, V2->V3 and V3->V3 across fee tie
   const premium = flashPremium(amount, 5);
   const deadline = await latestDeadline();
 
-  async function expectAdvancedProfit(label, leg1, leg2, reservesCheck) {
-    const out1 = getAmountOut(amount, reservesCheck.leg1ReserveIn, reservesCheck.leg1ReserveOut, reservesCheck.leg1FeeBps);
-    const out2 = getAmountOut(out1, reservesCheck.leg2ReserveIn, reservesCheck.leg2ReserveOut, reservesCheck.leg2FeeBps);
+  async function expectAdvancedProfit(label, legs, reserves) {
+    // Model the whole chain: every hop floors its own output, and each leg here sits on its own
+    // router, so the reserves observed by leg i are the ones passed in.
+    const outs = [];
+    let current = amount;
+    for (let i = 0; i < legs.length; i += 1) {
+      const r = reserves[i];
+      current = getAmountOut(current, r.reserveIn, r.reserveOut, r.feeBps);
+      outs.push(current);
+    }
+    const out2 = outs[outs.length - 1];
     const profit = out2 - amount - premium;
     assert.ok(profit > 0n, `${label}: expected positive modelled profit`);
 
     const ownerBefore = await f.weth.balanceOf(owner.address);
     const params = {
-      leg1: { ...leg1, amountOutMin: out1 - 1n },
-      leg2: { ...leg2, amountOutMin: out2 - 1n },
+      legs: legs.map((leg, i) => ({ ...leg, amountOutMin: outs[i] - 1n })),
       minProfit: profit,
       deadline,
     };
@@ -860,28 +869,104 @@ test('executeArbitrageAdvanced supports V3->V2, V2->V3 and V3->V3 across fee tie
   // V3 (fee 3000, expensive USDC) -> V2 routerA (cheap USDC): WETH -> USDC -> WETH.
   await expectAdvancedProfit(
     'V3->V2',
-    v3Leg(v3Addr, f.addrs.weth, f.addrs.usdc, 3000),
-    v2Leg(f, { router: f.addrs.a, tokenIn: f.addrs.usdc, tokenOut: f.addrs.weth }),
-    { leg1ReserveIn: WETH_RES_B, leg1ReserveOut: USDC_RES_B, leg1FeeBps: 30, leg2ReserveIn: USDC_RES_A, leg2ReserveOut: WETH_RES_A, leg2FeeBps: 30 }
+    [
+      v3Leg(v3Addr, f.addrs.weth, f.addrs.usdc, 3000),
+      v2Leg(f, { router: f.addrs.a, tokenIn: f.addrs.usdc, tokenOut: f.addrs.weth }),
+    ],
+    [
+      { reserveIn: WETH_RES_B, reserveOut: USDC_RES_B, feeBps: 30 },
+      { reserveIn: USDC_RES_A, reserveOut: WETH_RES_A, feeBps: 30 },
+    ]
   );
 
   // V2 routerB (expensive USDC) -> V3 fee 500 (cheap USDC): WETH -> USDC -> WETH.
   // This uses a fresh fee tier and routerB, so initial A/B reserves still describe the trade.
   await expectAdvancedProfit(
     'V2->V3',
-    v2Leg(f, { router: f.addrs.b }),
-    v3Leg(v3Addr, f.addrs.usdc, f.addrs.weth, 500),
-    { leg1ReserveIn: WETH_RES_B, leg1ReserveOut: USDC_RES_B, leg1FeeBps: 30, leg2ReserveIn: USDC_RES_A, leg2ReserveOut: WETH_RES_A, leg2FeeBps: 5 }
+    [
+      v2Leg(f, { router: f.addrs.b }),
+      v3Leg(v3Addr, f.addrs.usdc, f.addrs.weth, 500),
+    ],
+    [
+      { reserveIn: WETH_RES_B, reserveOut: USDC_RES_B, feeBps: 30 },
+      { reserveIn: USDC_RES_A, reserveOut: WETH_RES_A, feeBps: 5 },
+    ]
   );
 
   // V3 fee 4000 (40 bps, expensive) -> V3 fee 2500 (25 bps, cheap): same router in both legs
   // is allowed by the advanced entry point across distinct fee tiers.
   await expectAdvancedProfit(
     'V3->V3 fee tiers',
-    v3Leg(v3Addr, f.addrs.weth, f.addrs.usdc, 4000),
-    v3Leg(v3Addr, f.addrs.usdc, f.addrs.weth, 2500),
-    { leg1ReserveIn: WETH_RES_B, leg1ReserveOut: USDC_RES_B, leg1FeeBps: 40, leg2ReserveIn: USDC_RES_A, leg2ReserveOut: WETH_RES_A, leg2FeeBps: 25 }
+    [
+      v3Leg(v3Addr, f.addrs.weth, f.addrs.usdc, 4000),
+      v3Leg(v3Addr, f.addrs.usdc, f.addrs.weth, 2500),
+    ],
+    [
+      { reserveIn: WETH_RES_B, reserveOut: USDC_RES_B, feeBps: 40 },
+      { reserveIn: USDC_RES_A, reserveOut: WETH_RES_A, feeBps: 25 },
+    ]
   );
+});
+
+test('executeArbitrageAdvanced runs a three-leg WETH -> USDC -> USDT -> WETH cycle', async () => {
+  const f = await deployFixture();
+
+  // Third pool: USDC/USDT at parity so the triangle closes. Each leg runs on its own router,
+  // so every leg observes its initial reserves (the same assumption the model makes).
+  const routerE = await deploy('MockRouter', 30);
+  const e = await routerE.getAddress();
+  await wait(f.usdc.mint(e, P('1000000', 6)));
+  await wait(f.usdt.mint(e, P('1000000', 6)));
+  await wait(routerE.setReserve(f.addrs.usdc, P('1000000', 6)));
+  await wait(routerE.setReserve(f.addrs.usdt, P('1000000', 6)));
+  await wait(f.arb.setRouterAllowed(e, true));
+
+  const amount = P('2', 18);
+  const premium = flashPremium(amount, 5);
+  const deadline = await latestDeadline();
+
+  const legs = [
+    // Borrow WETH and sell it where USDC is richest (routerB: 3,150 USDC/WETH).
+    v2Leg(f, { router: f.addrs.b, tokenIn: f.addrs.weth, tokenOut: f.addrs.usdc }),
+    // Cross to USDT at parity on the fresh routerE.
+    v2Leg(f, { router: e, tokenIn: f.addrs.usdc, tokenOut: f.addrs.usdt }),
+    // Buy WETH back where it is cheapest in USDT (routerC: 3,000 USDT/WETH).
+    v2Leg(f, { router: f.addrs.c, tokenIn: f.addrs.usdt, tokenOut: f.addrs.weth }),
+  ];
+  const reserves = [
+    { reserveIn: WETH_RES_B, reserveOut: USDC_RES_B, feeBps: 30 },
+    { reserveIn: P('1000000', 6), reserveOut: P('1000000', 6), feeBps: 30 },
+    { reserveIn: USDC_RES_A, reserveOut: WETH_RES_A, feeBps: 30 }, // routerC holds 3,000,000 USDT / 1,000 WETH
+  ];
+
+  const outs = [];
+  let current = amount;
+  for (let i = 0; i < legs.length; i += 1) {
+    current = getAmountOut(current, reserves[i].reserveIn, reserves[i].reserveOut, reserves[i].feeBps);
+    outs.push(current);
+  }
+  const profit = outs[outs.length - 1] - amount - premium;
+  assert.ok(profit > 0n, 'three-leg cycle must model a positive profit');
+
+  const ownerBefore = await f.weth.balanceOf(owner.address);
+  const receipt = await wait(
+    f.arb.executeArbitrageAdvanced(f.addrs.weth, amount, {
+      legs: legs.map((leg, i) => ({ ...leg, amountOutMin: outs[i] - 1n })),
+      minProfit: profit,
+      deadline,
+    })
+  );
+  assert.equal(receipt.status, 1);
+
+  assert.equal((await f.weth.balanceOf(owner.address)) - ownerBefore, profit, 'exact profit forwarded');
+  assert.equal(await f.weth.balanceOf(f.addrs.arb), 0n, 'contract keeps no WETH');
+  assert.equal(await f.usdc.balanceOf(f.addrs.arb), 0n, 'no USDC left behind');
+  assert.equal(await f.usdt.balanceOf(f.addrs.arb), 0n, 'no USDT left behind');
+  const ev = parseArbEvent(receipt);
+  assert.ok(ev, 'ArbExecuted emitted');
+  assert.equal(ev.args.profit, profit);
+  assert.equal(ev.args.premium, premium);
+  assert.equal(ev.args.asset.toLowerCase(), f.addrs.weth.toLowerCase());
 });
 
 test('executeArbitrageAdvanced validates legs, enforces amountOutMin, and keeps reverts atomic', async () => {
@@ -897,8 +982,10 @@ test('executeArbitrageAdvanced validates legs, enforces amountOutMin, and keeps 
 
   const amount = P('10', 18);
   const base = {
-    leg1: v3Leg(v3Addr, f.addrs.weth, f.addrs.usdc, 3000),
-    leg2: v2Leg(f, { router: f.addrs.a, tokenIn: f.addrs.usdc, tokenOut: f.addrs.weth }),
+    legs: [
+      v3Leg(v3Addr, f.addrs.weth, f.addrs.usdc, 3000),
+      v2Leg(f, { router: f.addrs.a, tokenIn: f.addrs.usdc, tokenOut: f.addrs.weth }),
+    ],
     minProfit: 0n,
     deadline: await latestDeadline(),
   };
@@ -916,22 +1003,48 @@ test('executeArbitrageAdvanced validates legs, enforces amountOutMin, and keeps 
     if (args) assert.deepEqual(decoded.args, args);
   };
 
+  // Swaps one leg of the base cycle while keeping everything else intact.
+  const withLeg = (index, overrides) => ({
+    ...base,
+    legs: base.legs.map((leg, i) => (i === index ? { ...leg, ...overrides } : leg)),
+  });
+
   const invalid = [
     ['zero amount', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, 0n, base)],
     ['expired deadline', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, deadline: 1n })],
-    ['leg1 tokenIn != asset', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg1: { ...base.leg1, tokenIn: f.addrs.usdc } })],
-    ['leg1 tokenOut == asset', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg1: { ...base.leg1, tokenOut: f.addrs.weth } })],
-    ['leg2 tokenIn != leg1 tokenOut', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg2: { ...base.leg2, tokenIn: f.addrs.weth } })],
-    ['leg2 tokenOut != asset', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg2: { ...base.leg2, tokenOut: f.addrs.usdc } })],
-    ['same leg tokens', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg1: { ...base.leg1, tokenOut: f.addrs.weth } })],
-    ['zero router', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg1: { ...base.leg1, router: ethers.ZeroAddress } })],
-    ['zero tokenIn', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg1: { ...base.leg1, tokenIn: ethers.ZeroAddress } })],
-    ['zero tokenOut', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg1: { ...base.leg1, tokenOut: ethers.ZeroAddress } })],
-    ['unknown kind', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg1: { ...base.leg1, kind: 2 } })],
-    ['V2 with non-zero fee', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg2: { ...base.leg2, fee: 3000 } })],
-    ['V3 with zero fee', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg1: { ...base.leg1, fee: 0 } })],
-    ['V3 fee >= 1e6', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg1: { ...base.leg1, fee: 1_000_000 } })],
-    ['V3 fee not whole bps', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, leg1: { ...base.leg1, fee: 150 } })],
+    ['zero legs', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, legs: [] })],
+    ['fewer than two legs', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, legs: [base.legs[0]] })],
+    ['more legs than MAX_LEGS', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, { ...base, legs: Array.from({ length: 9 }, () => base.legs[0]) })],
+    ['leg1 tokenIn != asset', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { tokenIn: f.addrs.usdc }))],
+    ['leg1 tokenOut == asset', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { tokenOut: f.addrs.weth }))],
+    ['leg2 tokenIn != leg1 tokenOut', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(1, { tokenIn: f.addrs.weth }))],
+    ['leg2 tokenOut != asset', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(1, { tokenOut: f.addrs.usdc }))],
+    ['same leg tokens', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { tokenOut: f.addrs.weth }))],
+    ['broken chain between legs', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, {
+      ...base,
+      legs: [
+        base.legs[0], // WETH -> USDC
+        v2Leg(f, { router: f.addrs.a, tokenIn: f.addrs.usdt, tokenOut: f.addrs.usdc }), // USDT -> USDC breaks the chain
+        v2Leg(f, { router: f.addrs.c, tokenIn: f.addrs.usdc, tokenOut: f.addrs.weth }),
+      ],
+    })],
+    ['intermediate leg ends on the borrowed asset', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, {
+      ...base,
+      legs: [
+        base.legs[0], // WETH -> USDC
+        v2Leg(f, { router: f.addrs.a, tokenIn: f.addrs.usdc, tokenOut: f.addrs.weth }), // back to WETH too early
+        v2Leg(f, { router: f.addrs.b, tokenIn: f.addrs.weth, tokenOut: f.addrs.usdt }),
+        v2Leg(f, { router: f.addrs.c, tokenIn: f.addrs.usdt, tokenOut: f.addrs.weth }),
+      ],
+    })],
+    ['zero router', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { router: ethers.ZeroAddress }))],
+    ['zero tokenIn', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { tokenIn: ethers.ZeroAddress }))],
+    ['zero tokenOut', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { tokenOut: ethers.ZeroAddress }))],
+    ['unknown kind', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { kind: 2 }))],
+    ['V2 with non-zero fee', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(1, { fee: 3000 }))],
+    ['V3 with zero fee', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { fee: 0 }))],
+    ['V3 fee >= 1e6', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { fee: 1_000_000 }))],
+    ['V3 fee not whole bps', () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { fee: 150 }))],
   ];
   for (const [label, tx] of invalid) {
     await expectRevert(tx, 'BadParams');
@@ -952,10 +1065,7 @@ test('executeArbitrageAdvanced validates legs, enforces amountOutMin, and keeps 
   const out1 = getAmountOut(amount, WETH_RES_B, USDC_RES_B, 30);
   let err;
   try {
-    await f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, {
-      ...base,
-      leg1: { ...base.leg1, amountOutMin: out1 + 1n },
-    });
+    await f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { amountOutMin: out1 + 1n }));
   } catch (e) {
     err = e;
   }
@@ -964,10 +1074,7 @@ test('executeArbitrageAdvanced validates legs, enforces amountOutMin, and keeps 
   // ...and the contract re-checks the actual balance delta when a router skips its own check.
   await wait(v3.setSkipMinOutCheck(true));
   await expectRevert(
-    () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, {
-      ...base,
-      leg1: { ...base.leg1, amountOutMin: out1 + 1n },
-    }),
+    () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { amountOutMin: out1 + 1n })),
     'InsufficientOutput',
     [out1.toString(), (out1 + 1n).toString()]
   );
@@ -976,10 +1083,7 @@ test('executeArbitrageAdvanced validates legs, enforces amountOutMin, and keeps 
   await wait(v3.setReserve(f.addrs.weth, 4000, WETH_RES_B));
   await wait(v3.setReserve(f.addrs.usdc, 4000, 1n));
   await expectRevert(
-    () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, {
-      ...base,
-      leg1: { ...base.leg1, fee: 4000 },
-    }),
+    () => f.arb.executeArbitrageAdvanced.staticCall(f.addrs.weth, amount, withLeg(0, { fee: 4000 })),
     'BadParams'
   );
 });
@@ -1083,8 +1187,10 @@ test('executeArbitrageAdvancedBalancer charges the live collector fee (FixedPoin
   assert.ok(profit > 0n);
 
   const params = {
-    leg1: { kind: 0, router: f.addrs.b, tokenIn: f.addrs.weth, tokenOut: f.addrs.usdc, fee: 0, amountOutMin: out1 - 1n },
-    leg2: { kind: 0, router: f.addrs.a, tokenIn: f.addrs.usdc, tokenOut: f.addrs.weth, fee: 0, amountOutMin: out2 - 1n },
+    legs: [
+      { kind: 0, router: f.addrs.b, tokenIn: f.addrs.weth, tokenOut: f.addrs.usdc, fee: 0, amountOutMin: out1 - 1n },
+      { kind: 0, router: f.addrs.a, tokenIn: f.addrs.usdc, tokenOut: f.addrs.weth, fee: 0, amountOutMin: out2 - 1n },
+    ],
     minProfit: profit,
     deadline: await latestDeadline(),
   };

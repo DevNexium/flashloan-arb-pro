@@ -15,17 +15,18 @@ contextBridge.exposeInMainWorld('api', {
   saveRpc: (networkId, rpcUrl) => ipcRenderer.invoke('rpc:save', { networkId, rpcUrl }),
   testRpc: (networkId, rpcUrl) => ipcRenderer.invoke('rpc:test', { networkId, rpcUrl }),
 
-  // MetaMask wallet bridge
+  // MetaMask wallet bridge (networkName: 'sepolia' default, or a live network such as 'base')
   walletStatus: () => ipcRenderer.invoke('wallet:status'),
-  openWalletBridge: () => ipcRenderer.invoke('wallet:openBridge'),
+  openWalletBridge: (networkName) => ipcRenderer.invoke('wallet:openBridge', { networkName }),
   disconnectWallet: () => ipcRenderer.invoke('wallet:disconnect'),
-  connectWallet: () => ipcRenderer.invoke('wallet:connect'),
+  connectWallet: (networkName) => ipcRenderer.invoke('wallet:connect', { networkName }),
 
-  // Sepolia testnet
-  testnetView: () => ipcRenderer.invoke('testnet:view'),
-  testnetDeploy: () => ipcRenderer.invoke('testnet:deploy'),
-  testnetFaucet: (symbol) => ipcRenderer.invoke('testnet:faucet', { symbol }),
-  testnetWrap: (amountHuman) => ipcRenderer.invoke('testnet:wrap', { amountHuman }),
+  // Trade workspace: Sepolia testnet (default) or a live network (Base / Ethereum / Arbitrum).
+  // Every call takes the network name explicitly so separate per-chain state files stay isolated.
+  testnetView: (networkName) => ipcRenderer.invoke('testnet:view', { networkName }),
+  testnetDeploy: (networkName) => ipcRenderer.invoke('testnet:deploy', { networkName }),
+  testnetFaucet: (symbol, networkName) => ipcRenderer.invoke('testnet:faucet', { symbol, networkName }),
+  testnetWrap: (amountHuman, networkName) => ipcRenderer.invoke('testnet:wrap', { amountHuman, networkName }),
   testnetScan: (opts) => ipcRenderer.invoke('testnet:scan', opts),
   testnetPreview: (opts) => ipcRenderer.invoke('testnet:preview', opts),
   testnetExecute: (opts) => ipcRenderer.invoke('testnet:execute', opts),
@@ -39,4 +40,32 @@ contextBridge.exposeInMainWorld('api', {
     return () => ipcRenderer.removeListener('real:scanProgress', listener);
   },
   realDryRun: (opts) => ipcRenderer.invoke('real:dryRun', opts),
+
+  // Read-only Swap watch (live event feed)
+  realWatchStart: (opts) => ipcRenderer.invoke('real:watchStart', opts),
+  realWatchStop: () => ipcRenderer.invoke('real:watchStop'),
+  realWatchStatus: () => ipcRenderer.invoke('real:watchStatus'),
+  onWatchEvent: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('real:watchEvent', listener);
+    return () => ipcRenderer.removeListener('real:watchEvent', listener);
+  },
+
+  // Opportunity sniper (read-only detection loop; staging/trading stays manual via the Trade ticket)
+  realSniperStart: (opts) => ipcRenderer.invoke('real:sniperStart', opts),
+  realSniperStop: () => ipcRenderer.invoke('real:sniperStop'),
+  realSniperStatus: () => ipcRenderer.invoke('real:sniperStatus'),
+  onSniperEvent: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('real:sniperEvent', listener);
+    return () => ipcRenderer.removeListener('real:sniperEvent', listener);
+  },
+
+  // Read-only Aave V3 liquidation scan (one-shot, no transactions)
+  realLiqScan: (opts) => ipcRenderer.invoke('real:liqScan', opts),
+  onLiqProgress: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('real:liqProgress', listener);
+    return () => ipcRenderer.removeListener('real:liqProgress', listener);
+  },
 });

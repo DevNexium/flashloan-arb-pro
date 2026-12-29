@@ -7,7 +7,7 @@
  */
 
 const { ethers } = require('ethers');
-const { getNetwork, resolveRpc, maskRpcUrl, findDex, enabledDexes, enabledVenues, findPair } = require('./config');
+const { getNetwork, resolveRpc, maskRpcUrl, findDex, enabledDexes, enabledVenues, findPair, findToken } = require('./config');
 const {
   getAmountOut,
   evaluateTwoSwap,
@@ -19,6 +19,7 @@ const {
   balancerFlashFee,
   poolPrice,
 } = require('./amm');
+const { createGraph, addPairPools, findBestCycle, cycleRouteLabel } = require('./routes');
 const { parseAmount, fmtAmount, toFloat, fmtPrice, fmtGwei, fmtPct } = require('./format');
 
 const { c, rule } = require('./logger');
@@ -60,6 +61,10 @@ function resolveDirection(pair, assetSymbol) {
 
 function serializePlan(plan) {
   if (!plan) return null;
+  const legs = Array.isArray(plan.legs) && plan.legs.length ? plan.legs : [plan.leg1, plan.leg2];
+  const first = legs[0];
+  const last = legs[legs.length - 1];
+  const outs = Array.isArray(plan.outs) && plan.outs.length === legs.length ? plan.outs : [plan.out1, plan.out2];
   return {
     direction: plan.direction,
     amountIn: plan.amountIn,
@@ -68,57 +73,83 @@ function serializePlan(plan) {
     premium: plan.premium,
     grossProfit: plan.grossProfit,
     netProfit: plan.netProfit,
-    firstDex: plan.leg1.pool.name,
-    firstDexId: plan.leg1.pool.dexId,
-    firstVersion: plan.leg1.version || 2,
-    firstFeeBps: plan.leg1.feeBps,
-    secondDex: plan.leg2.pool.name,
-    secondDexId: plan.leg2.pool.dexId,
-    secondVersion: plan.leg2.version || 2,
-    secondFeeBps: plan.leg2.feeBps,
+    firstDex: first.pool.name,
+    firstDexId: first.pool.dexId,
+    firstVersion: first.version || 2,
+    firstFeeBps: first.feeBps,
+    secondDex: last.pool.name,
+    secondDexId: last.pool.dexId,
+    secondVersion: last.version || 2,
+    secondFeeBps: last.feeBps,
+    // N-leg route details. Pair plans keep hops: 2, cycle: false and path: null so older
+    // consumers only see additive fields.
+    hops: legs.length,
+    cycle: Boolean(plan.cycle),
+    path: Array.isArray(plan.path) ? plan.path.slice() : null,
+    routeLabel: legs.map((leg) => leg.pool.name).join(' \u2192 '),
+    outs: outs.slice(),
+    legs: legs.map((leg) => ({
+      dex: leg.pool.name,
+      dexId: leg.pool.dexId,
+      version: leg.version || 2,
+      feeBps: leg.feeBps,
+      tokenIn: leg.tokenIn,
+      tokenOut: leg.tokenOut,
+    })),
   };
+}
+
+/** The ordered leg list of a plan (cycle plans carry `legs`; pair plans only leg1/leg2). */
+function planLegs(plan) {
+  if (!plan) return [];
+  return Array.isArray(plan.legs) && plan.legs.length ? plan.legs : [plan.leg1, plan.leg2].filter(Boolean);
 }
 
 /** True when at least one leg needs the advanced (V3-capable) contract entry point. */
 function isAdvancedPlan(plan) {
-  return Boolean(plan && (plan.leg1.version === 3 || plan.leg2.version === 3));
+  return planLegs(plan).some((leg) => leg && leg.version === 3) || Boolean(plan && plan.cycle);
 }
 
 /**
- * Builds the exact params/advancedParams structs for one route. Legacy V2-only routes keep the
- * original ArbParams (executeArbitrage / executeArbitrageBalancer); routes with a V3 leg use
- * AdvancedArbParams with per-leg kinds, fee tiers and a slippage-protected amountOutMin.
+ * Builds the exact params/advancedParams structs for one route of two or more legs. Legacy
+ * two-leg V2 routes keep the original ArbParams (executeArbitrage / executeArbitrageBalancer);
+ * anything with a V3 leg or more than two legs uses AdvancedArbParams with per-leg kinds, fee
+ * tiers and a slippage-protected amountOutMin per hop.
+ *
+ * Token addresses come from the legs themselves when present (cycle legs carry them); the
+ * legacy pair legs only know 'X'/'Y', so the first leg is asset->other and the last leg
+ * other->asset, which is exactly what a two-leg pair plan means.
  */
-function buildExecutionCall({ leg1, leg2, asset, other, out1, out2, minProfit, deadline }) {
-  const params = {
-    routerBuy: leg1.pool.router,
-    routerSell: leg2.pool.router,
-    pathBuy: [asset.address, other.address],
-    pathSell: [other.address, asset.address],
-    minProfit,
-    deadline,
-  };
-  const useAdvanced = Boolean(leg1.version === 3 || leg2.version === 3);
+function buildExecutionCall({ legs, outs, asset, other, minProfit, deadline }) {
+  const list = Array.isArray(legs) ? legs.filter(Boolean) : [];
+  if (list.length < 2) throw new Error('buildExecutionCall needs at least two legs');
+  const outputs = Array.isArray(outs) && outs.length === list.length ? outs : null;
   const minOut = (amountOut) =>
     amountOut > 0n ? (BigInt(amountOut) * BigInt(10000 - DEFAULT_SLIPPAGE_BPS)) / 10000n : 0n;
+  const tokenInFor = (leg, i) => leg.tokenInAddress || (i === 0 ? asset.address : other.address);
+  const tokenOutFor = (leg, i) =>
+    leg.tokenOutAddress || (i === list.length - 1 ? asset.address : other.address);
+  const useAdvanced = list.length > 2 || list.some((leg) => leg.version === 3);
+  const params = !useAdvanced
+    ? {
+        routerBuy: list[0].pool.router,
+        routerSell: list[1].pool.router,
+        pathBuy: [asset.address, other.address],
+        pathSell: [other.address, asset.address],
+        minProfit,
+        deadline,
+      }
+    : null;
   const advancedParams = useAdvanced
     ? {
-        leg1: {
-          kind: leg1.version === 3 ? 1 : 0,
-          router: leg1.pool.router,
-          tokenIn: asset.address,
-          tokenOut: other.address,
-          fee: leg1.version === 3 ? leg1.pool.fee : 0,
-          amountOutMin: minOut(out1),
-        },
-        leg2: {
-          kind: leg2.version === 3 ? 1 : 0,
-          router: leg2.pool.router,
-          tokenIn: other.address,
-          tokenOut: asset.address,
-          fee: leg2.version === 3 ? leg2.pool.fee : 0,
-          amountOutMin: minOut(out2),
-        },
+        legs: list.map((leg, i) => ({
+          kind: leg.version === 3 ? 1 : 0,
+          router: leg.pool.router,
+          tokenIn: tokenInFor(leg, i),
+          tokenOut: tokenOutFor(leg, i),
+          fee: leg.version === 3 ? leg.pool.fee : 0,
+          amountOutMin: outputs ? minOut(outputs[i]) : 0n,
+        })),
         minProfit,
         deadline,
       }
@@ -227,8 +258,12 @@ async function convertGasToAsset({
   };
 }
 
-/** Builds an async leg quoter: V2 maths locally, V3 through QuoterV2 eth_call with memoisation. */
-function makeLegQuoter(provider, pair, deadlineAt = Infinity) {
+/**
+ * Builds an async leg quoter: V2 maths locally, V3 through QuoterV2 eth_call with memoisation.
+ * `resolveTokens(leg)` maps a leg to its [tokenIn, tokenOut]; pair legs default to the pair's
+ * X/Y tokens, cycle legs pass their own address resolver.
+ */
+function makeLegQuoter(provider, pair, deadlineAt = Infinity, resolveTokens) {
   const cache = new Map();
   const maxCacheEntries = 8192;
   const maxConcurrentQuotes = 8;
@@ -254,8 +289,12 @@ function makeLegQuoter(provider, pair, deadlineAt = Infinity) {
     }
     const key = `${String(leg.pool.pool).toLowerCase()}|${leg.tokenIn}|${x.toString()}`;
     if (cache.has(key)) return cache.get(key);
-    const tokenIn = leg.tokenIn === 'X' ? pair.base : pair.quote;
-    const tokenOut = leg.tokenOut === 'X' ? pair.base : pair.quote;
+    const [tokenIn, tokenOut] = resolveTokens
+      ? resolveTokens(leg)
+      : [
+          leg.tokenIn === 'X' ? pair.base : pair.quote,
+          leg.tokenOut === 'X' ? pair.base : pair.quote,
+        ];
     const quote = withQuoteSlot(async () => {
       assertScanWithinDeadline(deadlineAt);
       try {
@@ -730,9 +769,401 @@ function _printAlternatives(pair, result) {
   }
 }
 
+/** Shared console output for one row's gas estimate, gas conversion and after-gas verdict. */
+function _printGasOutcome(r, asset, network) {
+  const gasSourceText = r.gasEstimateSource === 'estimate' ? 'eth_estimateGas' : 'fallback constant';
+  console.log(
+    `    Gas cost     : ${r.gasUnits.toLocaleString('en-US')} gas (${gasSourceText}) @ ${fmtGwei(r.gasPriceWei)} = ${fmtAmount(r.gasCostWei, 18, { maxFrac: 8 })} ${network.nativeSymbol}`
+  );
+  if (r.gasEstimateError) {
+    console.log(c.yellow(`    ! gas estimate fallback (${r.gasEstimateError})`));
+  }
+  if (r.gasNetted) {
+    const convText =
+      r.gasCostAssetSource === 'wrapped-native'
+        ? 'wrapped native 1:1'
+        : r.gasCostAssetSource === 'zero-gas'
+          ? 'zero gas price'
+          : 'live DEX quote on the deepest pair pool';
+    console.log(
+      `    Gas in ${r.flashAsset.padEnd(5)}: ${_fmtNet(r.gasCostAsset, asset.decimals)} ${r.flashAsset} (${convText})`
+    );
+    const ok = r.netAfterGasWei > 0n;
+    const amountText = `${r.netAfterGasWei > 0n ? '+' : ''}${_fmtNet(r.netAfterGasWei, asset.decimals)} ${r.flashAsset}`;
+    console.log(
+      `    After gas    : ${ok ? c.green(`${amountText}  -> PROFITABLE (before MEV/competition)`) : c.red(`${amountText}  -> NOT profitable after gas`)}`
+    );
+  } else {
+    console.log(
+      c.yellow(
+        `    Gas not netted: ${r.gasCostAssetError || 'gas could not be priced in the borrowed asset'}; gas is paid separately in ${network.nativeSymbol}`
+      )
+    );
+  }
+}
+
+function _printCycleAlternatives(r, asset) {
+  for (const alt of r.alternatives || []) {
+    if (alt.plan) {
+      console.log(
+        c.dim(
+          `    Other: borrow ${alt.flashAsset} via ${alt.flashProviderLabel || 'Aave V3'} -> ${alt.plan.routeLabel} -> ` +
+            `net ${fmtAmount(alt.plan.netProfit, asset.decimals, { maxFrac: 8 })} ${alt.flashAsset} after flash fee (before gas; lower expected profit)`
+        )
+      );
+    } else {
+      console.log(c.dim(`    Other (borrow ${alt.flashAsset}${alt.flashProviderLabel ? ` via ${alt.flashProviderLabel}` : ''}): no trade size is profitable.`));
+    }
+  }
+}
+
+/** Console output for one multi-hop cycle row (see _scanCycles). */
+function _printCycleRow(r, network) {
+  const asset = findToken(network, r.flashAsset);
+  console.log('');
+  console.log(
+    c.bold(
+      `  MULTI-HOP CYCLE  ${r.pair}  (flash-borrow ${r.flashAsset} via ${r.flashProviderLabel || 'Aave V3'}, ${
+        r.flashLiquidity === null || r.flashLiquidity === undefined
+          ? 'liquidity n/a'
+          : `${fmtAmount(r.flashLiquidity, asset.decimals, { maxFrac: 2 })} ${r.flashAsset} liquidity`
+      })`
+    )
+  );
+  console.log(c.dim(`    Diagnostics: ${r.rpcCalls || 0} RPC calls · ${r.elapsedMs || 0} ms · ${r.hops} hops`));
+  for (const e of r.errors) console.log(c.yellow(`    ! ${e}`));
+  if (!r.plan) {
+    console.log(c.dim('    Result: no multi-hop cycle beats the flash-loan fee plus DEX fees.'));
+    _printCycleAlternatives(r, asset);
+    return;
+  }
+  const p = r.plan;
+  console.log(
+    `    Best route   : borrow ${fmtAmount(p.amountIn, asset.decimals)} ${r.flashAsset} via ${r.flashProviderLabel || 'Aave V3'} -> ${p.routeLabel}`
+  );
+  console.log(
+    `    Hops         : ${(p.legs || []).map((leg) => `${leg.tokenIn} -> ${leg.tokenOut} on ${leg.dex}`).join('   ·   ')}`
+  );
+  const path = p.path || [];
+  const outs = p.outs || [];
+  const outParts = outs.map((out, i) => {
+    let decimals = asset.decimals;
+    if (path[i + 1]) {
+      try {
+        decimals = findToken(network, path[i + 1]).decimals;
+      } catch {
+        decimals = asset.decimals;
+      }
+    }
+    return `${fmtAmount(out, decimals, { maxFrac: 4 })} ${path[i + 1] || ''}`;
+  });
+  console.log(`    Outputs      : ${outParts.join(' -> ')}`);
+  console.log(
+    `    Net profit   : ${_fmtNet(p.netProfit, asset.decimals)} ${r.flashAsset} (after flash fee ${_fmtNet(p.premium, asset.decimals)} ${r.flashAsset})`
+  );
+  _printGasOutcome(r, asset, network);
+  _printCycleAlternatives(r, asset);
+}
+
 /**
  * Read-only scan across pairs and DEXs. Never needs a private key and never sends a transaction.
  */
+/** Resolves the network's wrapped native token as { symbol, address, decimals } or null. */
+function _wrappedNativeToken(network) {
+  const entry = Object.entries(network.tokens || {}).find(
+    ([, t]) => String(t.address || '').toLowerCase() === String(network.wrappedNative || '').toLowerCase()
+  );
+  if (!entry) return null;
+  return { symbol: entry[0], address: entry[1].address, decimals: entry[1].decimals };
+}
+
+/** Decimals of a token symbol on this network, falling back to `fallback` when unknown. */
+function _decimalsOf(network, symbol, fallback) {
+  try {
+    return findToken(network, symbol).decimals;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Parses a `--route WETH>USDC>CBBTC>WETH` spec into an ordered token-symbol array. Separators
+ * `>`, `->`, `,` and whitespace are accepted; a missing closing hop is appended automatically.
+ * Returns { path } or { error }.
+ */
+function _parseRouteSpec(spec, network) {
+  const raw = String(spec || '').trim();
+  if (!raw) return { path: null };
+  const parts = raw
+    .split(/\s*(?:->|>|,|\/)\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length < 3) {
+    return { error: `--route needs at least three tokens, e.g. WETH>USDC>CBBTC>WETH (got "${raw}")` };
+  }
+  const upper = parts.map((s) => s.toUpperCase());
+  if (upper[0] !== upper[upper.length - 1]) upper.push(upper[0]);
+  for (const symbol of upper) {
+    try {
+      findToken(network, symbol);
+    } catch (err) {
+      return { error: err.message };
+    }
+  }
+  return { path: upper };
+}
+
+/** Maps each adjacent hop of a route to its configured pair. Returns { pairs } or { error }. */
+function _routePairs(network, path) {
+  const pairs = [];
+  for (let i = 0; i + 1 < path.length; i += 1) {
+    const a = path[i];
+    const b = path[i + 1];
+    const hit = network.pairs.find((p) => (p[0] === a && p[1] === b) || (p[0] === b && p[1] === a));
+    if (!hit) return { error: `no configured pair for the hop ${a} -> ${b} on ${network.id}` };
+    pairs.push(findPair(network, `${hit[0]}/${hit[1]}`));
+  }
+  return { pairs };
+}
+
+/** Serialises the pools a cycle actually trades through, one entry per hop. */
+function _cyclePoolRows(plan, network) {
+  return plan.legs.map((leg) => {
+    const hopPair = _hopPairSymbols(network, leg.from, leg.to);
+    const isV3 = leg.version === 3;
+    const xDecimals = hopPair ? _decimalsOf(network, hopPair[0], 18) : 18;
+    const yDecimals = hopPair ? _decimalsOf(network, hopPair[1], 18) : 18;
+    return {
+      dex: leg.pool.name,
+      dexId: leg.pool.dexId,
+      version: isV3 ? 3 : 2,
+      ...(isV3
+        ? { fee: leg.pool.fee, liquidity: leg.pool.liquidity, sqrtPriceX96: leg.pool.sqrtPriceX96 }
+        : {}),
+      pair: leg.pool.pair,
+      hop: `${leg.from} \u2192 ${leg.to}`,
+      tokenX: hopPair ? hopPair[0] : null,
+      tokenY: hopPair ? hopPair[1] : null,
+      reserveX: isV3 ? null : leg.pool.reserveX,
+      reserveY: isV3 ? null : leg.pool.reserveY,
+      liquidityUsd: typeof leg.liquidityUsd === 'number' ? leg.liquidityUsd : null,
+      price: isV3 ? null : poolPrice(leg.pool, xDecimals, yDecimals),
+      feeBps: leg.feeBps,
+    };
+  });
+}
+
+/** Configured base/quote symbols for the hop a -> b, or null when the pair is not configured. */
+function _hopPairSymbols(network, a, b) {
+  const hit = (network.pairs || []).find(
+    (p) => (p[0] === a && p[1] === b) || (p[0] === b && p[1] === a)
+  );
+  return hit ? [hit[0], hit[1]] : null;
+}
+
+/**
+ * Multi-hop pass run after the per-pair scan: joins every pair's already-verified pools into one
+ * token graph (tokens = nodes, pools = directed edges) and searches for closed cycles of 3..4
+ * swaps that start and end on the wrapped native token. Borrowing the wrapped native keeps gas
+ * netting exact (1:1) even when an intermediate hop uses a token gas cannot be quoted in.
+ *
+ * Returns { rows, summary }. Only cycles that are profitable BEFORE gas become rows - the pair
+ * scan owns the "no edge" reporting for everything else.
+ */
+async function _scanCycles({
+  provider,
+  network,
+  block,
+  feeInfo,
+  premiumBps,
+  balancerFee,
+  balancerFeePercentage,
+  balancerFeeError,
+  capCache,
+  balancerCapCache,
+  scanContract,
+  maxAmountHuman,
+  minLiquidityUsd,
+  gasPriceWei,
+  pairPools,
+  assetSymbol,
+  deadlineAt,
+  shouldCancel,
+}) {
+  const wrapped = _wrappedNativeToken(network);
+  if (!wrapped) return { rows: [], summary: 'wrapped native token is not configured' };
+  if (assetSymbol && String(assetSymbol).toUpperCase() !== wrapped.symbol.toUpperCase()) {
+    return { rows: [], summary: `skipped: --asset ${assetSymbol} is not the wrapped native token (${wrapped.symbol})` };
+  }
+  const graph = createGraph();
+  let poolsJoined = 0;
+  for (const entry of pairPools) {
+    addPairPools(graph, entry.pair, entry.pools);
+    poolsJoined += entry.pools.length;
+  }
+  if (poolsJoined === 0 || !graph.tokens.has(wrapped.symbol)) {
+    return { rows: [], summary: `joined ${poolsJoined} pools; no cycle through ${wrapped.symbol}` };
+  }
+
+  const cycleQuoteOut = makeLegQuoter(provider, null, deadlineAt, (leg) => [
+    { address: leg.tokenInAddress },
+    { address: leg.tokenOutAddress },
+  ]);
+  const providers = await _flashProviders(provider, network, wrapped, {
+    premiumBps,
+    balancerFee,
+    aaveCapCache: capCache,
+    balancerCapCache,
+  });
+
+  const candidates = [];
+  let cycles = 0;
+  let combos = 0;
+  let evaluated = 0;
+  for (const fp of providers) {
+    const maxAmount = _applyMaxAmount(fp.capacity.cap, maxAmountHuman, wrapped);
+    let plan = null;
+    if (maxAmount > 0n && !(shouldCancel && shouldCancel())) {
+      const found = await findBestCycle({
+        graph,
+        borrowSymbol: wrapped.symbol,
+        premiumBps: fp.premiumBps,
+        premiumFn: fp.premiumFn,
+        maxAmount,
+        quoteOut: cycleQuoteOut,
+      });
+      plan = found.plan;
+      cycles = Math.max(cycles, found.cycles);
+      combos += found.combos;
+      evaluated += found.evaluated;
+    }
+    candidates.push({
+      provider: fp,
+      capacity: fp.capacity,
+      maxAmount,
+      plan,
+      quoteValue: plan ? toFloat(plan.netProfit, wrapped.decimals) : -Infinity,
+    });
+  }
+
+  const chosen = selectBestCandidate(candidates);
+  const plan = chosen.plan;
+  const baseSummary = `joined ${poolsJoined} pools across ${pairPools.length} pairs; ${cycles} candidate cycles, ${combos} pool routes, ${evaluated} sized`;
+  if (!plan) {
+    return { rows: [], summary: `${baseSummary}; no multi-hop cycle beats the flash + DEX fees` };
+  }
+
+  // Gas: always the advanced entry point (a cycle has more than two legs) and always netted
+  // 1:1 because the borrowed asset IS the wrapped native token.
+  const deadline = BigInt(block.timestamp + DEFAULT_DEADLINE_SECONDS);
+  const call = buildExecutionCall({
+    legs: planLegs(plan),
+    outs: plan.outs,
+    asset: wrapped,
+    other: wrapped,
+    minProfit: 0n,
+    deadline,
+  });
+  let gasUnits = SCAN_GAS_UNITS;
+  let gasEstimateSource = 'fallback';
+  let gasEstimateError = scanContract.error || null;
+  if (scanContract.ok) {
+    try {
+      gasUnits = await chain.estimateExecuteGas({
+        provider,
+        artifact: scanContract.artifact,
+        contractAddress: scanContract.address,
+        from: scanContract.owner,
+        asset: wrapped.address,
+        amount: plan.amountIn,
+        flashProvider: chosen.provider.id,
+        advancedParams: call.advancedParams,
+      });
+      gasEstimateSource = 'estimate';
+      gasEstimateError = null;
+    } catch (err) {
+      gasEstimateError = (err && err.revert && err.revert.message) || (err && err.message) || String(err);
+    }
+  }
+  const gasCostWei = gasUnits * gasPriceWei;
+  const gasConversion = await convertGasToAsset({
+    provider,
+    network,
+    pair: null,
+    pools: [],
+    asset: wrapped,
+    gasCostWei,
+  });
+  const gasCostAsset = gasConversion.amount;
+  const gasNetted = gasCostAsset !== null;
+  const netAfterGas = gasNetted ? plan.netProfit - gasCostAsset : null;
+  const profitableBeforeGas = plan.netProfit > 0n;
+  const profitableAfterGas = gasNetted && netAfterGas > 0n;
+
+  const rows = [
+    {
+      cycle: true,
+      pair: plan.path.join(' \u2192 '),
+      base: plan.path[0],
+      quote: plan.path[1],
+      blockNumber: block.number,
+      direction: 'X',
+      flashAsset: wrapped.symbol,
+      otherAsset: plan.path[1],
+      path: plan.path.slice(),
+      hops: plan.hops,
+      pools: _cyclePoolRows(plan, network),
+      priceGapPct: null,
+      flashProvider: chosen.provider.id,
+      flashProviderLabel: chosen.provider.label,
+      flashLiquidity: chosen.capacity.cap,
+      flashLiquiditySource: chosen.capacity.source,
+      flashFeePercentage: chosen.provider.feePercentage.toString(),
+      flashFeePct: _providerFeePct(chosen.provider),
+      maxAmount: chosen.maxAmount,
+      premiumBps,
+      balancerFeePercentage: balancerFeePercentage === null ? null : balancerFeePercentage.toString(),
+      balancerFeeError,
+      minLiquidityUsd,
+      liquidityFiltered: [],
+      liquidityFilterWarning: null,
+      plan: serializePlan(plan),
+      gasPriceWei,
+      feeMode: feeInfo.eip1559 ? 'eip1559' : 'legacy',
+      baseFeePerGas: feeInfo.baseFeePerGas,
+      maxFeePerGas: feeInfo.maxFeePerGas,
+      maxPriorityFeePerGas: feeInfo.maxPriorityFeePerGas,
+      gasUnits: gasUnits,
+      gasEstimateSource,
+      gasEstimateError,
+      gasNetted,
+      gasCostWei,
+      gasCostAsset,
+      gasCostAssetSource: gasConversion.source,
+      gasCostAssetError: gasConversion.error,
+      netAfterGasWei: netAfterGas,
+      profitableBeforeGas,
+      profitableAfterGas,
+      executable: profitableAfterGas,
+      incomplete: false,
+      alternatives: candidates
+        .filter((cand) => cand !== chosen)
+        .map((cand) => ({
+          direction: 'X',
+          flashAsset: wrapped.symbol,
+          flashProvider: cand.provider.id,
+          flashProviderLabel: cand.provider.label,
+          plan: serializePlan(cand.plan),
+        })),
+      errors: [],
+    },
+  ];
+  return {
+    rows,
+    summary: `${baseSummary}; best cycle ${plan.path.join(' -> ')} nets ${plan.netProfit.toString()} wei ${wrapped.symbol} before gas`,
+  };
+}
+
 async function scan(options = {}) {
   return _scan(options, Infinity);
 }
@@ -803,6 +1234,7 @@ async function _scan(options = {}, deadlineAt) {
   const dexes = enabledVenues(network);
 
   const results = [];
+  const pairPools = []; // { pair, pools } accumulators for the multi-hop cycle pass
   for (let pairIndex = 0; pairIndex < pairSpecs.length; pairIndex += 1) {
     const pair = pairSpecs[pairIndex];
     if (shouldCancel && shouldCancel()) break;
@@ -821,6 +1253,7 @@ async function _scan(options = {}, deadlineAt) {
       factoryCache,
       _liquidityOptions(network, pair, pricesInfo, minLiquidityUsd)
     );
+    pairPools.push({ pair, pools });
     const quoteOut = makeLegQuoter(provider, pair, deadlineAt);
     const hasV3 = pools.some((p) => p.version === 3);
 
@@ -887,12 +1320,10 @@ async function _scan(options = {}, deadlineAt) {
     if (plan && scanContract.ok) {
       const deadline = BigInt(block.timestamp + DEFAULT_DEADLINE_SECONDS);
       const call = buildExecutionCall({
-        leg1: plan.leg1,
-        leg2: plan.leg2,
+        legs: planLegs(plan),
+        outs: plan.outs || [plan.out1, plan.out2],
         asset,
         other,
-        out1: plan.out1,
-        out2: plan.out2,
         minProfit: 0n,
         deadline,
       });
@@ -1022,6 +1453,36 @@ async function _scan(options = {}, deadlineAt) {
     }
   }
 
+  // Multi-hop cycles across every pair scanned above. Never fails the scan: a cycle-pass error
+  // is reported as a summary line and the pair rows still return.
+  let cycleSummary = null;
+  try {
+    const cycleRun = await _scanCycles({
+      provider,
+      network,
+      block,
+      feeInfo,
+      premiumBps,
+      balancerFee,
+      balancerFeePercentage,
+      balancerFeeError,
+      capCache,
+      balancerCapCache,
+      scanContract,
+      maxAmountHuman,
+      minLiquidityUsd,
+      gasPriceWei,
+      pairPools,
+      assetSymbol,
+      deadlineAt,
+      shouldCancel,
+    });
+    results.push(...cycleRun.rows);
+    cycleSummary = cycleRun.summary;
+  } catch (err) {
+    cycleSummary = `failed (${(err && err.shortMessage) || (err && err.message) || String(err)})`;
+  }
+
   if (json) {
     if (!silent) {
       console.log(
@@ -1042,6 +1503,7 @@ async function _scan(options = {}, deadlineAt) {
             balancerFeePercentage: balancerFeePercentage === null ? null : balancerFeePercentage.toString(),
             balancerFeeError,
             minLiquidityUsd,
+            multiHop: cycleSummary,
             results,
           },
           jsonReplacer,
@@ -1074,6 +1536,10 @@ async function _scan(options = {}, deadlineAt) {
   console.log(c.dim('  Read-only: no wallet is used and no transaction is sent by "scan".'));
 
   for (const r of results) {
+    if (r.cycle) {
+      _printCycleRow(r, network);
+      continue;
+    }
     const pair = findPair(network, r.pair);
     if (r.failed) {
       console.log('');
@@ -1120,8 +1586,10 @@ async function _scan(options = {}, deadlineAt) {
     }
 
     const p = r.plan;
+    const routeText =
+      p.hops > 2 && p.routeLabel ? p.routeLabel : `swap on ${p.firstDex} -> swap on ${p.secondDex}`;
     console.log(
-      `    Best route   : borrow ${fmtAmount(p.amountIn, asset.decimals)} ${r.flashAsset} via ${r.flashProviderLabel || 'Aave V3'} -> swap on ${p.firstDex} -> swap on ${p.secondDex}`
+      `    Best route   : borrow ${fmtAmount(p.amountIn, asset.decimals)} ${r.flashAsset} via ${r.flashProviderLabel || 'Aave V3'} -> ${routeText}`
     );
     console.log(
       `    Outputs      : ${fmtAmount(p.out1, other.decimals, { maxFrac: 4 })} ${r.otherAsset} -> ${fmtAmount(p.out2, asset.decimals, { maxFrac: 8 })} ${r.flashAsset}`
@@ -1129,47 +1597,26 @@ async function _scan(options = {}, deadlineAt) {
     console.log(
       `    Net profit   : ${_fmtNet(p.netProfit, asset.decimals)} ${r.flashAsset} (after flash fee ${_fmtNet(p.premium, asset.decimals)} ${r.flashAsset})`
     );
-    const gasSourceText = r.gasEstimateSource === 'estimate' ? 'eth_estimateGas' : 'fallback constant';
-    console.log(
-      `    Gas cost     : ${r.gasUnits.toLocaleString('en-US')} gas (${gasSourceText}) @ ${fmtGwei(r.gasPriceWei)} = ${fmtAmount(r.gasCostWei, 18, { maxFrac: 8 })} ${network.nativeSymbol}`
-    );
-    if (r.gasEstimateError) {
-      console.log(c.yellow(`    ! gas estimate fallback (${r.gasEstimateError})`));
-    }
-    if (r.gasNetted) {
-      const convText =
-        r.gasCostAssetSource === 'wrapped-native'
-          ? 'wrapped native 1:1'
-          : r.gasCostAssetSource === 'zero-gas'
-            ? 'zero gas price'
-            : 'live DEX quote on the deepest pair pool';
-      console.log(
-        `    Gas in ${r.flashAsset.padEnd(5)}: ${_fmtNet(r.gasCostAsset, asset.decimals)} ${r.flashAsset} (${convText})`
-      );
-      const ok = r.netAfterGasWei > 0n;
-      const amountText = `${r.netAfterGasWei > 0n ? '+' : ''}${_fmtNet(r.netAfterGasWei, asset.decimals)} ${r.flashAsset}`;
-      console.log(
-        `    After gas    : ${ok ? c.green(`${amountText}  -> PROFITABLE (before MEV/competition)`) : c.red(`${amountText}  -> NOT profitable after gas`)}`
-      );
-    } else {
-      console.log(
-        c.yellow(
-          `    Gas not netted: ${r.gasCostAssetError || 'gas could not be priced in the borrowed asset'}; gas is paid separately in ${network.nativeSymbol}`
-        )
-      );
-    }
+    _printGasOutcome(r, asset, network);
     if (r.note) console.log(c.yellow(`    ${r.note}`));
     _printAlternatives(pair, r);
   }
 
-  const executablePairs = results.filter((r) => r.executable).map((r) => r.pair);
+  const executablePairs = results.filter((r) => !r.cycle && r.executable).map((r) => r.pair);
   const beforeGasOnlyPairs = results
-    .filter((r) => !r.gasNetted && r.profitableBeforeGas)
+    .filter((r) => !r.cycle && !r.gasNetted && r.profitableBeforeGas)
     .map((r) => r.pair);
+  const executableCycles = results.filter((r) => r.cycle && r.executable).map((r) => r.pair);
   console.log('');
   rule();
+  if (cycleSummary) {
+    console.log(c.dim(`  Multi-hop pass: ${cycleSummary}`));
+  }
   if (executablePairs.length > 0) {
     console.log(c.green(`  Pairs profitable after estimated gas: ${executablePairs.join(', ')}`));
+  }
+  if (executableCycles.length > 0) {
+    console.log(c.green(`  Multi-hop cycles profitable after estimated gas: ${executableCycles.join('  |  ')}`));
   }
   if (beforeGasOnlyPairs.length > 0) {
     console.log(
@@ -1181,6 +1628,10 @@ async function _scan(options = {}, deadlineAt) {
   const nextPair = executablePairs[0] || beforeGasOnlyPairs[0];
   if (nextPair) {
     console.log(`  Next: inspect with "node scripts/cli.js real run --pair ${nextPair}" (dry run, still no transaction).`);
+  } else if (executableCycles.length > 0) {
+    console.log(
+      `  Next: inspect the multi-hop cycle with "node scripts/cli.js real run --route ${executableCycles[0].replace(/ -> /g, ',')}" (dry run, still no transaction).`
+    );
   } else {
     console.log('  No profitable flash-loan arbitrage found right now.');
     console.log(c.dim('  This is the normal state of efficient markets: bots keep major pools aligned. Re-run later or'));
@@ -1232,6 +1683,7 @@ async function run(options = {}) {
     networkName,
     rpcUrl,
     pair: pairSpec,
+    route: routeSpec,
     first: firstDexSpec,
     second: secondDexSpec,
     assetSymbol,
@@ -1270,8 +1722,32 @@ async function run(options = {}) {
     await _abort('pass both --first and --second (or neither to auto-select the best route)', outFlags);
   }
 
+  if (routeSpec && (pairSpec || firstDexSpec || secondDexSpec)) {
+    await _abort('pass either --pair/--first/--second or --route, not both', outFlags);
+  }
+
+  const routeParsed = routeSpec ? _parseRouteSpec(routeSpec, network) : { path: null };
+  if (routeParsed.error) await _abort(routeParsed.error, outFlags);
+  const routePath = routeParsed.path;
+  const routePairsRes = routePath ? _routePairs(network, routePath) : { pairs: null };
+  if (routePairsRes.error) await _abort(routePairsRes.error, outFlags);
+  const routePairs = routePairsRes.pairs;
+
   const defaultPair = network.pairs[0].join('/');
-  const pair = findPair(network, pairSpec || defaultPair);
+  const pair = routePairs ? routePairs[0] : findPair(network, pairSpec || defaultPair);
+  const routeWrapped = routePath ? _wrappedNativeToken(network) : null;
+  if (routePath) {
+    if (!routeWrapped) await _abort(`${network.id} has no wrapped native token configured`, outFlags);
+    if (routePath[0] !== routeWrapped.symbol) {
+      await _abort(`--route must start and end on the wrapped native token ${routeWrapped.symbol} (gas is paid in it)`, outFlags);
+    }
+    if (assetSymbol && String(assetSymbol).toUpperCase() !== routeWrapped.symbol) {
+      await _abort(`--asset ${assetSymbol} conflicts with --route (a cycle borrows ${routeWrapped.symbol})`, outFlags);
+    }
+    if (amountHuman !== undefined && amountHuman !== null) {
+      await _abort('--amount is not supported with --route; the optimiser sizes the trade', outFlags);
+    }
+  }
 
   const block = await chain.readLatestBlock(provider);
   const restoreSnapshot = chain.pinProviderToBlock(provider, block.number);
@@ -1305,60 +1781,135 @@ async function run(options = {}) {
     forcedDexes = [firstDex, secondDex];
   }
 
-  const pricesInfo = await chain.getUsdPrices(provider, network, [pair.base, pair.quote]);
-  const fetched = await collectPools(
-    provider,
-    network,
-    pair,
-    forcedDexes || enabledVenues(network),
-    factoryCache,
-    _liquidityOptions(network, pair, pricesInfo, minLiquidityUsd)
-  );
-  const pools = fetched.pools;
-  if (forcedDexes) {
-    if (pools.length < 2) {
+  const routeTokens = routePath ? routePath.map((s) => findToken(network, s)) : [pair.base, pair.quote];
+  const pricesInfo = await chain.getUsdPrices(provider, network, routeTokens);
+
+  let pools = [];
+  let fetched = { pools: [], errors: [], filtered: [] };
+  let routeGraph = null;
+  if (routePairs) {
+    // A cycle spans several pairs: fetch each hop's pools and join them into one token graph.
+    routeGraph = createGraph();
+    for (const hopPair of routePairs) {
+      const hopFetched = await collectPools(
+        provider,
+        network,
+        hopPair,
+        enabledVenues(network),
+        factoryCache,
+        _liquidityOptions(network, hopPair, pricesInfo, minLiquidityUsd)
+      );
+      fetched.errors.push(...hopFetched.errors);
+      fetched.filtered.push(...hopFetched.filtered);
+      if (hopFetched.pools.length === 0) {
+        await _abort(
+          `no ${hopPair.base.symbol}/${hopPair.quote.symbol} pool on the configured DEXs` +
+            _filteredSummary(hopFetched.filtered) +
+            (hopFetched.errors.length ? ` (${hopFetched.errors.join('; ')})` : ''),
+          outFlags
+        );
+      }
+      addPairPools(routeGraph, hopPair, hopFetched.pools);
+      pools = pools.concat(hopFetched.pools);
+    }
+  } else {
+    fetched = await collectPools(
+      provider,
+      network,
+      pair,
+      forcedDexes || enabledVenues(network),
+      factoryCache,
+      _liquidityOptions(network, pair, pricesInfo, minLiquidityUsd)
+    );
+    pools = fetched.pools;
+    if (forcedDexes) {
+      if (pools.length < 2) {
+        await _abort(
+          `no ${pair.base.symbol}/${pair.quote.symbol} pool on one of the selected DEXs` +
+            _filteredSummary(fetched.filtered) +
+            (fetched.errors.length ? ` (${fetched.errors.join('; ')})` : ''),
+          outFlags
+        );
+      }
+      for (const dex of forcedDexes) {
+        if (!pools.some((p) => p.dexId === dex.id)) {
+          await _abort(`pool not found on ${dex.name}${_filteredSummary(fetched.filtered)}`, outFlags);
+        }
+      }
+    } else if (pools.length < 2) {
       await _abort(
-        `no ${pair.base.symbol}/${pair.quote.symbol} pool on one of the selected DEXs` +
+        `need at least two DEX pools with ${pair.base.symbol}/${pair.quote.symbol} liquidity` +
+          (minLiquidityUsd > 0 ? ` above the $${minLiquidityUsd} minimum` : '') +
           _filteredSummary(fetched.filtered) +
           (fetched.errors.length ? ` (${fetched.errors.join('; ')})` : ''),
         outFlags
       );
     }
-    for (const dex of forcedDexes) {
-      if (!pools.some((p) => p.dexId === dex.id)) {
-        await _abort(`pool not found on ${dex.name}${_filteredSummary(fetched.filtered)}`, outFlags);
-      }
-    }
-  } else if (pools.length < 2) {
-    await _abort(
-      `need at least two DEX pools with ${pair.base.symbol}/${pair.quote.symbol} liquidity` +
-        (minLiquidityUsd > 0 ? ` above the $${minLiquidityUsd} minimum` : '') +
-        _filteredSummary(fetched.filtered) +
-        (fetched.errors.length ? ` (${fetched.errors.join('; ')})` : ''),
-      outFlags
-    );
   }
 
   // ---- Candidate routes ------------------------------------------------------------------
   // --asset pins the borrowed token. Otherwise both directions are evaluated (borrow base or
   // borrow quote), unless --amount fixes a size in base-token units.
   const fixedAmount = amountHuman !== undefined && amountHuman !== null;
-  const dirs = assetSymbol
-    ? [resolveDirection(pair, assetSymbol)]
-    : fixedAmount
-      ? [{ direction: 'X', asset: pair.base, other: pair.quote }]
-      : [
-          { direction: 'X', asset: pair.base, other: pair.quote },
-          { direction: 'Y', asset: pair.quote, other: pair.base },
-        ];
+  const dirs = routePath
+    ? [{ direction: 'X', asset: routeWrapped, other: findToken(network, routePath[1]) }]
+    : assetSymbol
+      ? [resolveDirection(pair, assetSymbol)]
+      : fixedAmount
+        ? [{ direction: 'X', asset: pair.base, other: pair.quote }]
+        : [
+            { direction: 'X', asset: pair.base, other: pair.quote },
+            { direction: 'Y', asset: pair.quote, other: pair.base },
+          ];
 
   const capCache = new Map();
   const balancerCapCache = new Map();
-  const quotePerBase = _midPrice(pools, pair);
+  const quotePerBase = routePath ? 1 : _midPrice(pools, pair);
   const quoteOut = makeLegQuoter(provider, pair);
   const hasV3Pools = pools.some((p) => p.version === 3);
   const candidates = [];
+  if (routePath) {
+    // One candidate per flash provider; the search is pinned to the requested cycle.
+    const cycleQuoteOut = makeLegQuoter(provider, pair, Infinity, (leg) => [
+      { address: leg.tokenInAddress },
+      { address: leg.tokenOutAddress },
+    ]);
+    const providers = await _flashProviders(provider, network, routeWrapped, {
+      premiumBps,
+      balancerFee,
+      aaveCapCache: capCache,
+      balancerCapCache,
+    });
+    for (const fp of providers) {
+      const maxAmount = _applyMaxAmount(fp.capacity.cap, maxAmountHuman, routeWrapped);
+      let candPlan = null;
+      if (maxAmount > 0n) {
+        candPlan = (
+          await findBestCycle({
+            graph: routeGraph,
+            borrowSymbol: routeWrapped.symbol,
+            premiumBps: fp.premiumBps,
+            premiumFn: fp.premiumFn,
+            maxAmount,
+            quoteOut: cycleQuoteOut,
+            path: routePath,
+          })
+        ).plan;
+      }
+      candidates.push({
+        direction: 'X',
+        asset: routeWrapped,
+        other: findToken(network, routePath[1]),
+        provider: fp,
+        capacity: fp.capacity,
+        maxAmount,
+        plan: candPlan,
+        quoteValue: candPlan ? toFloat(candPlan.netProfit, routeWrapped.decimals) : -Infinity,
+      });
+    }
+  }
   for (const d of dirs) {
+    if (routePath) break;
     const providers = await _flashProviders(provider, network, d.asset, {
       premiumBps,
       balancerFee,
@@ -1501,12 +2052,10 @@ async function run(options = {}) {
   let gasEstimateError = null;
   if (hasContract) {
     const provisional = buildExecutionCall({
-      leg1,
-      leg2,
+      legs: planLegs(plan),
+      outs: plan.outs || [plan.out1, plan.out2],
       asset,
       other,
-      out1: plan.out1,
-      out2: plan.out2,
       minProfit: userMinProfit ?? 0n,
       deadline,
     });
@@ -1551,12 +2100,10 @@ async function run(options = {}) {
   }
 
   const { useAdvanced, params, advancedParams } = buildExecutionCall({
-    leg1,
-    leg2,
+    legs: planLegs(plan),
+    outs: plan.outs || [plan.out1, plan.out2],
     asset,
     other,
-    out1: plan.out1,
-    out2: plan.out2,
     minProfit,
     deadline,
   });
@@ -1574,14 +2121,10 @@ async function run(options = {}) {
     log(c.bold(`  REAL NETWORK DRY RUN - ${network.label} (chain ${network.chainId})`));
   }
   rule();
-  if (execute) {
-    result.broadcastMode = broadcast.mode;
-    result.broadcastRpcHost = broadcast.mode === 'private' ? broadcast.rpcHost : null;
-    result.broadcastSource = broadcast.source;
-  }
   const flashFeePct = _providerFeePct(flashProviderInfo);
+  const routeLabel = plan.cycle && plan.path ? plan.path.join(' -> ') : pairName;
   log(
-    `  Pair ${pairName}   flash-borrow ${asset.symbol} via ${flashProviderInfo.label}   Aave V3 premium ${fmtPct(premiumBps)}   Balancer V2 fee ${
+    `  ${routeLabel}   flash-borrow ${asset.symbol} via ${flashProviderInfo.label}   Aave V3 premium ${fmtPct(premiumBps)}   Balancer V2 fee ${
       balancerFee.ok ? _fmtPercentNumber(_balancerFeePct(balancerFee.feePercentage)) : `unavailable (${balancerFee.error})`
     }   block ${block.number}   gas ${fmtGwei(gasPriceWei)}${feeInfo.eip1559 ? ' maxFee (EIP-1559)' : ' (legacy)'}`
   );
@@ -1590,8 +2133,22 @@ async function run(options = {}) {
   }
   _printPools(pools, pair);
   log(`  Route        : borrow ${fmtAmount(amount, asset.decimals)} ${asset.symbol} from ${flashProviderInfo.label}`);
-  log(`    Leg 1      : swap ${fmtAmount(amount, asset.decimals)} ${asset.symbol} -> ${fmtAmount(plan.out1, other.decimals, { maxFrac: 4 })} ${other.symbol} on ${leg1.pool.name} (router ${leg1.pool.router})`);
-  log(`    Leg 2      : swap ${fmtAmount(plan.out1, other.decimals, { maxFrac: 4 })} ${other.symbol} -> ${fmtAmount(plan.out2, asset.decimals, { maxFrac: 8 })} ${asset.symbol} on ${leg2.pool.name} (router ${leg2.pool.router})`);
+  const runLegs = planLegs(plan);
+  const runOuts = plan.outs || [plan.out1, plan.out2];
+  if (runLegs.length > 2) {
+    runLegs.forEach((leg, i) => {
+      const from = leg.tokenIn || (i === 0 ? asset.symbol : other.symbol);
+      const to = leg.tokenOut || (i === runLegs.length - 1 ? asset.symbol : other.symbol);
+      const decimalsIn = _decimalsOf(network, from, asset.decimals);
+      const decimalsOut = _decimalsOf(network, to, asset.decimals);
+      log(
+        `    Leg ${i + 1}      : swap ${fmtAmount(i === 0 ? amount : runOuts[i - 1], decimalsIn, { maxFrac: 4 })} ${from} -> ${fmtAmount(runOuts[i], decimalsOut, { maxFrac: 4 })} ${to} on ${leg.pool.name} (router ${leg.pool.router})`
+      );
+    });
+  } else {
+    log(`    Leg 1      : swap ${fmtAmount(amount, asset.decimals)} ${asset.symbol} -> ${fmtAmount(plan.out1, other.decimals, { maxFrac: 4 })} ${other.symbol} on ${leg1.pool.name} (router ${leg1.pool.router})`);
+    log(`    Leg 2      : swap ${fmtAmount(plan.out1, other.decimals, { maxFrac: 4 })} ${other.symbol} -> ${fmtAmount(plan.out2, asset.decimals, { maxFrac: 8 })} ${asset.symbol} on ${leg2.pool.name} (router ${leg2.pool.router})`);
+  }
   log(`  Flash fee    : ${_fmtNet(plan.premium, asset.decimals)} ${asset.symbol}`);
   log(
     `  Local estimate: net ${plan.netProfit >= 0n ? '+' : ''}${_fmtNet(plan.netProfit, asset.decimals)} ${asset.symbol} after flash fee (${flashProviderInfo.label} liquidity cap ${fmtAmount(capInfo.cap, asset.decimals, { maxFrac: 2 })} ${asset.symbol})`
@@ -1622,14 +2179,28 @@ async function run(options = {}) {
     mode: execute ? 'real-execute' : 'real-dry-run',
     network: network.id,
     chainId: network.chainId,
-    pair: pairName,
+    pair: routeLabel,
+    cycle: Boolean(plan.cycle),
+    path: plan.cycle && Array.isArray(plan.path) ? plan.path.slice() : null,
+    hops: plan.cycle ? plan.hops : 2,
     flashAsset: asset.symbol,
     flashProvider: flashProviderId,
     flashProviderLabel: flashProviderInfo.label,
     flashFeePercentage: flashProviderInfo.feePercentage.toString(),
     flashFeePct,
     direction,
-    route: { first: leg1.pool.name, firstDexId: leg1.pool.dexId, second: leg2.pool.name, secondDexId: leg2.pool.dexId },
+    route: plan.cycle
+      ? {
+          first: leg1.pool.name,
+          firstDexId: leg1.pool.dexId,
+          second: leg2.pool.name,
+          secondDexId: leg2.pool.dexId,
+          label: planLegs(plan)
+            .map((leg) => leg.pool.name)
+            .join(' \u2192 '),
+          hops: plan.hops,
+        }
+      : { first: leg1.pool.name, firstDexId: leg1.pool.dexId, second: leg2.pool.name, secondDexId: leg2.pool.dexId },
     amount: amount.toString(),
     out1: plan.out1.toString(),
     out2: plan.out2.toString(),
@@ -1668,6 +2239,11 @@ async function run(options = {}) {
     executed: false,
     useAdvanced,
   };
+  if (execute) {
+    result.broadcastMode = broadcast.mode;
+    result.broadcastRpcHost = broadcast.mode === 'private' ? broadcast.rpcHost : null;
+    result.broadcastSource = broadcast.source;
+  }
 
   // ---- eth_call simulation of the actual contract ---------------------------------------
   let simulatedProfit = null;
@@ -1729,32 +2305,30 @@ async function run(options = {}) {
     result.otherDecimals = other.decimals;
     result.isNativeAsset = isNativeAsset;
     result.owner = owner;
-    result.params = {
-      routerBuy: params.routerBuy,
-      routerSell: params.routerSell,
-      pathBuy: params.pathBuy,
-      pathSell: params.pathSell,
-      minProfit: params.minProfit.toString(),
-      deadline: params.deadline.toString(),
-    };
+    if (params) {
+      result.params = {
+        routerBuy: params.routerBuy,
+        routerSell: params.routerSell,
+        pathBuy: params.pathBuy,
+        pathSell: params.pathSell,
+        minProfit: params.minProfit.toString(),
+        deadline: params.deadline.toString(),
+      };
+    }
     if (useAdvanced) {
+      const serializeLeg = (leg) => ({
+        kind: leg.kind,
+        router: leg.router,
+        tokenIn: leg.tokenIn,
+        tokenOut: leg.tokenOut,
+        fee: leg.fee,
+        amountOutMin: leg.amountOutMin.toString(),
+      });
       result.advancedParams = {
-        leg1: {
-          kind: advancedParams.leg1.kind,
-          router: advancedParams.leg1.router,
-          tokenIn: advancedParams.leg1.tokenIn,
-          tokenOut: advancedParams.leg1.tokenOut,
-          fee: advancedParams.leg1.fee,
-          amountOutMin: advancedParams.leg1.amountOutMin.toString(),
-        },
-        leg2: {
-          kind: advancedParams.leg2.kind,
-          router: advancedParams.leg2.router,
-          tokenIn: advancedParams.leg2.tokenIn,
-          tokenOut: advancedParams.leg2.tokenOut,
-          fee: advancedParams.leg2.fee,
-          amountOutMin: advancedParams.leg2.amountOutMin.toString(),
-        },
+        // Legacy two-leg reports keep leg1/leg2; N-leg (cycle) reports use the legs array.
+        ...(advancedParams.legs
+          ? { legs: advancedParams.legs.map(serializeLeg) }
+          : { leg1: serializeLeg(advancedParams.leg1), leg2: serializeLeg(advancedParams.leg2) }),
         minProfit: advancedParams.minProfit.toString(),
         deadline: advancedParams.deadline.toString(),
       };

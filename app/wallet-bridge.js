@@ -78,6 +78,7 @@ class WalletBridge {
     this.account = null;
     this.chainId = null;
     this.providerName = null;
+    this.targetChainId = null;
     this.lastPollAt = 0;
     this.lastRequestAt = 0;
     this.lastResultAt = 0;
@@ -122,9 +123,15 @@ class WalletBridge {
     return this.port ? `http://127.0.0.1:${this.port}` : null;
   }
 
-  /** URL to open in the user's browser. The token lives in the fragment (#token=...) so it is not sent as a path/query. */
+  /**
+   * URL to open in the user's browser. The token lives in the fragment (#token=...) so it is not sent as a
+   * path/query; the optional `chain` fragment entry tells the bridge page which network it is expected to be
+   * on (Base / Ethereum / Arbitrum / Sepolia). Without it the page keeps its Sepolia default.
+   */
   get url() {
-    return this.port ? `${this.baseUrl}/#token=${this.token}` : null;
+    if (!this.port) return null;
+    const chain = this.targetChainId ? `&chain=${this.targetChainId}` : '';
+    return `${this.baseUrl}/#token=${this.token}${chain}`;
   }
 
   async open() {
@@ -157,6 +164,7 @@ class WalletBridge {
     this.account = null;
     this.chainId = null;
     this.providerName = null;
+    this.targetChainId = null;
     this.lastPollAt = 0;
     this.lastRequestAt = 0;
     this.lastResultAt = 0;
@@ -196,6 +204,9 @@ class WalletBridge {
    */
   async connect({ chainId, chainName = 'Sepolia', nativeSymbol = 'ETH', rpcUrl, explorerUrl } = {}) {
     await this.ensureStarted();
+    const target = normaliseChainId(chainId) || 1;
+    // Record the target before opening the page so the bridge tab shows the right expected network.
+    this.targetChainId = target;
     if (!this.isBrowserConnected() || !this._hasRecentContact()) {
       await this.open();
     }
@@ -205,7 +216,6 @@ class WalletBridge {
     if (!account) throw rpcError('MetaMask did not return an account.', 'NO_ACCOUNT');
 
     let current = normaliseChainId(await this.request('eth_chainId', []));
-    const target = normaliseChainId(chainId) || 1;
     if (current !== target) {
       const hex = `0x${target.toString(16)}`;
       try {

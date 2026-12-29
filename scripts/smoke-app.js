@@ -7,15 +7,18 @@
  *   npm run smoke
  *
  * Launches Electron hidden, lets the renderer load its real HTML/CSS/JS, then drives the actual UI:
- *   - checks the empty Sepolia testnet onboarding state (no fake $0.00, no junk values)
- *   - connects MetaMask through an in-memory mock wallet bridge, mints a faucet token, wraps ETH, deploys
- *     the contract, previews a route (eth_call simulation) and executes the arbitrage, then verifies the
- *     on-chain history rows, realised P&L hero figure and cumulative chart render from the mocked receipts
+ *   - checks the empty Base live Trade onboarding state (no fake $0.00, no junk values)
+ *   - connects MetaMask on Base (chain 8453) through an in-memory mock wallet bridge, deploys the
+ *     contract, previews a live route (positive net after gas) and executes the arbitrage, then verifies
+ *     the on-chain history rows, realised P&L hero figure and cumulative chart render from mocked receipts
+ *   - switches the Trade network to Sepolia: checks state isolation (history 0), wrong-chain handling,
+ *     connects through the bridge, mints a faucet token, wraps ETH, deploys, previews and executes
+ *   - switches back to Base, reconnects and checks the Base history is restored
  *   - checks the borrow-asset selects only list tokens of the chosen pair
  *   - switches to the read-only Live scan tab, scans deterministic fixtures, and runs a dry run
  *
- * Uses throwaway state / profile folders so it never touches your real testnet state or settings.
- * FLASHLOAN_ARB_SMOKE_MOCK=1 uses deterministic fixtures for wallet, testnet, scan and dry-run flows. No public
+ * Uses throwaway state / profile folders so it never touches your real trade state or settings.
+ * FLASHLOAN_ARB_SMOKE_MOCK=1 uses deterministic fixtures for wallet, trade, scan and dry-run flows. No public
  * RPC is needed, so this UI check remains reproducible when the network or RPC provider is unavailable.
  */
 
@@ -54,6 +57,10 @@ const res = spawnSync(electronBinary, [ROOT, '--smoke-test'], {
 });
 
 const stdout = res.stdout || '';
+if (process.env.FLASHLOAN_ARB_UI_BENCH === '1') {
+  const benchmark = stdout.split(/\r?\n/).find((l) => l.startsWith('UI_BENCH_RESULT '));
+  console.log(benchmark || 'UI benchmark unavailable.');
+}
 const line = stdout.split(/\r?\n/).find((l) => l.startsWith('SMOKE_RESULT '));
 
 if (!line) {

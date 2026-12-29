@@ -69,20 +69,8 @@ function _resolvePremium(amountIn, premiumBps, premiumFn) {
  * returns the exact output for one leg (V2 maths or a QuoterV2 eth_call) as a BigInt or Promise.
  * An optional `premiumFn(amount)` overrides the Aave `premiumBps` fee model (e.g. Balancer V2).
  */
-async function evaluateTwoSwapAsync(amountIn, leg1, leg2, premiumBps, quoteOut, premiumFn) {
-  const x = _big(amountIn, 'amountIn');
-  if (typeof quoteOut !== 'function') throw new TypeError('quoteOut must be a function');
-  const out1 = _big(await quoteOut(leg1, x), 'leg1 output');
-  const out2 = _big(await quoteOut(leg2, out1), 'leg2 output');
-  const premium = _resolvePremium(x, premiumBps, premiumFn);
-  return {
-    amountIn: x,
-    out1,
-    out2,
-    premium,
-    grossProfit: out2 - x,
-    netProfit: out2 - x - premium,
-  };
+function evaluateTwoSwapAsync(amountIn, leg1, leg2, premiumBps, quoteOut, premiumFn) {
+  return evaluateCycleAsync(amountIn, [leg1, leg2], premiumBps, quoteOut, premiumFn);
 }
 
 /** Geometric sample sizes between lo and hi (both included), used by the async V3 optimiser. */
@@ -114,14 +102,14 @@ function _sampleAmounts(lo, hi, count) {
 }
 
 /**
- * Optimises a mixed V2/V3 route. V2-only routes should keep using the exact synchronous
- * optimizeTwoSwap; this sampler/refiner exists because V3 output is only available through an
- * async quoter and is not a simple constant-product formula. It evaluates a geometric grid over
- * [minAmount, maxAmount], then refines around the best sample. Returns the same result shape.
+ * Optimises a mixed V2/V3 route of two or more legs. V2-only routes should keep using the exact
+ * synchronous optimizeCycle; this sampler/refiner exists because V3 output is only available
+ * through an async quoter and is not a simple constant-product formula. It evaluates a geometric
+ * grid over [minAmount, maxAmount], then refines around the best sample. Returns the same result
+ * shape as the synchronous optimiser.
  */
-async function optimizeTwoSwapAsync({
-  leg1,
-  leg2,
+async function optimizeCycleAsync({
+  legs,
   premiumBps,
   premiumFn,
   maxAmount,
@@ -131,6 +119,9 @@ async function optimizeTwoSwapAsync({
   refine = 16,
   maxRounds = 5,
 }) {
+  if (!Array.isArray(legs) || legs.length < 2) {
+    throw new Error(`A cycle needs at least two legs, got ${Array.isArray(legs) ? legs.length : typeof legs}`);
+  }
   const hi0 = _big(maxAmount, 'maxAmount');
   const lo0 = _big(minAmount, 'minAmount');
   if (hi0 < lo0 || hi0 <= 0n) {
@@ -143,7 +134,7 @@ async function optimizeTwoSwapAsync({
     const key = x.toString();
     if (cache.has(key)) return cache.get(key);
     evaluations += 1;
-    const result = await evaluateTwoSwapAsync(x, leg1, leg2, premiumBps, quoteOut, premiumFn);
+    const result = await evaluateCycleAsync(x, legs, premiumBps, quoteOut, premiumFn);
     cache.set(key, result);
     return result;
   };
@@ -197,6 +188,12 @@ async function optimizeTwoSwapAsync({
   return { ...best, maxAmount: hi0, profitable: true, searched: evaluations };
 }
 
+/** Two-leg wrapper over optimizeCycleAsync (see optimizeTwoSwap). */
+async function optimizeTwoSwapAsync(opts) {
+  const { leg1, leg2, ...rest } = opts;
+  return optimizeCycleAsync({ ...rest, legs: [leg1, leg2] });
+}
+
 /**
  * Simulates: borrow `amountIn` of tokenIn -> swap on leg1 (tokenIn -> tokenOut)
  * -> swap all proceeds on leg2 (tokenOut -> tokenIn) -> repay amountIn + premium.
@@ -204,14 +201,68 @@ async function optimizeTwoSwapAsync({
  * A leg is { reserveIn, reserveOut, feeBps } for the direction it is used in.
  */
 function evaluateTwoSwap(amountIn, leg1, leg2, premiumBps, premiumFn) {
+  return evaluateCycle(amountIn, [leg1, leg2], premiumBps, premiumFn);
+}
+
+/**
+ * Simulates a closed cycle of `legs.length >= 2` swaps: borrow `amountIn` of the borrowed asset,
+ * run every leg in order (each leg spends only what the previous one returned), then repay
+ * `amountIn + premium`. The cycle must end on the borrowed asset, so `out2` is again denominated
+ * in it and `netProfit` is directly comparable across routes of different lengths.
+ *
+ * Each leg is { reserveIn, reserveOut, feeBps } already oriented for the direction it is used in.
+ * `out1` is the first leg's output (the first intermediate token) and `out2` the last leg's
+ * output, so a two-leg cycle returns exactly what evaluateTwoSwap returns. `outs` carries every
+ * intermediate amount for callers that need to model a longer route.
+ */
+function evaluateCycle(amountIn, legs, premiumBps, premiumFn) {
   const x = _big(amountIn, 'amountIn');
-  const out1 = getAmountOut(x, leg1.reserveIn, leg1.reserveOut, leg1.feeBps);
-  const out2 = getAmountOut(out1, leg2.reserveIn, leg2.reserveOut, leg2.feeBps);
+  if (!Array.isArray(legs) || legs.length < 2) {
+    throw new Error(`A cycle needs at least two legs, got ${Array.isArray(legs) ? legs.length : typeof legs}`);
+  }
+  const outs = new Array(legs.length);
+  let current = x;
+  for (let i = 0; i < legs.length; i += 1) {
+    current = getAmountOut(current, legs[i].reserveIn, legs[i].reserveOut, legs[i].feeBps);
+    outs[i] = current;
+  }
   const premium = _resolvePremium(x, premiumBps, premiumFn);
+  const out2 = current;
   return {
     amountIn: x,
-    out1,
+    out1: outs[0],
     out2,
+    outs,
+    premium,
+    grossProfit: out2 - x,
+    netProfit: out2 - x - premium,
+  };
+}
+
+/**
+ * Async equivalent of evaluateCycle for routes containing V3 legs. `quoteOut(leg, amountIn)`
+ * returns the exact output for one leg (V2 maths or a QuoterV2 eth_call) as a BigInt or Promise.
+ * An optional `premiumFn(amount)` overrides the Aave `premiumBps` fee model (e.g. Balancer V2).
+ */
+async function evaluateCycleAsync(amountIn, legs, premiumBps, quoteOut, premiumFn) {
+  const x = _big(amountIn, 'amountIn');
+  if (typeof quoteOut !== 'function') throw new TypeError('quoteOut must be a function');
+  if (!Array.isArray(legs) || legs.length < 2) {
+    throw new Error(`A cycle needs at least two legs, got ${Array.isArray(legs) ? legs.length : typeof legs}`);
+  }
+  const outs = new Array(legs.length);
+  let current = x;
+  for (let i = 0; i < legs.length; i += 1) {
+    current = _big(await quoteOut(legs[i], current), `leg ${i + 1} output`);
+    outs[i] = current;
+  }
+  const premium = _resolvePremium(x, premiumBps, premiumFn);
+  const out2 = current;
+  return {
+    amountIn: x,
+    out1: outs[0],
+    out2,
+    outs,
     premium,
     grossProfit: out2 - x,
     netProfit: out2 - x - premium,
@@ -251,14 +302,36 @@ function _roundingPeriod(leg1) {
 }
 
 /**
- * Finds the input size that maximises net profit.
+ * Widest per-leg rounding period across a cycle. Each hop floors its own output, so a longer
+ * route accumulates at least as much integer sawtooth as its coarsest hop; scanning a window
+ * sized on the largest hop keeps the final local scan from missing the integer optimum.
+ */
+function _maxRoundingPeriod(legs) {
+  let period = 1;
+  for (const leg of legs) {
+    const p = _roundingPeriod(leg);
+    if (p > period) period = p;
+  }
+  return period;
+}
+
+/**
+ * Finds the input size that maximises net profit for a closed cycle of two or more legs.
  *
  * Profit(x) is concave on [0, maxAmount] up to integer rounding (composition of concave swap
  * functions minus linear cost). A ternary search locates the smooth optimum, then an exact scan
  * over a window of a few rounding periods around it (plus both range endpoints) picks the best
  * integer size. If no size yields a strictly positive net profit, the zero result is returned.
+ *
+ * @param {Array}    opts.legs        Ordered, already-oriented legs; at least two.
+ * @param {Array}   [opts.periodLegs] Legs whose rounding period sizes the final local scan.
+ *                                     Defaults to `legs`; the 2-leg entry point passes only its
+ *                                     first leg so its window stays bit-for-bit identical.
  */
-function optimizeTwoSwap({ leg1, leg2, premiumBps, premiumFn, maxAmount, minAmount = 1n }) {
+function optimizeCycle({ legs, premiumBps, premiumFn, maxAmount, minAmount = 1n, periodLegs }) {
+  if (!Array.isArray(legs) || legs.length < 2) {
+    throw new Error(`A cycle needs at least two legs, got ${Array.isArray(legs) ? legs.length : typeof legs}`);
+  }
   const hi0 = _big(maxAmount, 'maxAmount');
   const lo0 = _big(minAmount, 'minAmount');
   const premium = premiumFn ? 0n : _big(premiumBps, 'premiumBps');
@@ -270,7 +343,7 @@ function optimizeTwoSwap({ leg1, leg2, premiumBps, premiumFn, maxAmount, minAmou
   let evaluations = 0;
   const evaluate = (x) => {
     evaluations += 1;
-    return evaluateTwoSwap(x, leg1, leg2, premium, premiumFn);
+    return evaluateCycle(x, legs, premium, premiumFn);
   };
 
   const minX = lo0 < 1n ? 1n : lo0;
@@ -304,7 +377,7 @@ function optimizeTwoSwap({ leg1, leg2, premiumBps, premiumFn, maxAmount, minAmou
 
   // Expand the scan window by a few rounding periods (capped) so the sawtooth does not hide
   // the true integer optimum.
-  const window = BigInt(Math.min(4 * _roundingPeriod(leg1) + 8, LOCAL_SCAN_LIMIT));
+  const window = BigInt(Math.min(4 * _maxRoundingPeriod(periodLegs || legs) + 8, LOCAL_SCAN_LIMIT));
   let scanLo = lo - window;
   if (scanLo < minX) scanLo = minX;
   let scanHi = hi + window;
@@ -326,6 +399,23 @@ function optimizeTwoSwap({ leg1, leg2, premiumBps, premiumFn, maxAmount, minAmou
     return { ..._ZERO_RESULT, maxAmount: hi0, profitable: false, searched: evaluations };
   }
   return { ...best, maxAmount: hi0, profitable: true, searched: evaluations };
+}
+
+/**
+ * Finds the input size that maximises net profit for exactly two legs.
+ *
+ * Kept as a thin wrapper over optimizeCycle so the two-leg path (the simulator, the pair scanner
+ * and its tests) shares one implementation while keeping its original rounding window.
+ */
+function optimizeTwoSwap({ leg1, leg2, premiumBps, premiumFn, maxAmount, minAmount = 1n }) {
+  return optimizeCycle({
+    legs: [leg1, leg2],
+    premiumBps,
+    premiumFn,
+    maxAmount,
+    minAmount,
+    periodLegs: [leg1],
+  });
 }
 
 /**
@@ -450,8 +540,12 @@ module.exports = {
   balancerFlashFee,
   evaluateTwoSwap,
   evaluateTwoSwapAsync,
+  evaluateCycle,
+  evaluateCycleAsync,
   optimizeTwoSwap,
   optimizeTwoSwapAsync,
+  optimizeCycle,
+  optimizeCycleAsync,
   buildLegs,
   findBestPlan,
   applyPlanToPools,

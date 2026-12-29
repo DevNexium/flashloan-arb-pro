@@ -6,23 +6,39 @@
  * Every contract address below was checked against live chain state
  * (router.factory(), factory.getPair(WETH, USDC) != 0, Aave provider.getPool(), token symbol/decimals).
  * Fees are the DEX swap fees in basis points (30 = 0.30%) and were checked against
- * router.getAmountsOut() on a live pair; Biswap charges 20 bps, not the 10 bps shown by some
- * third-party lists. `factory` is the router's own factory() result, recorded so the fork suite can
- * detect a router/config mismatch before any trade is built.
+ * router.getAmountsOut() on a live pair. Biswap and ApeSwap both charge 20 bps (0.20%), not the
+ * 30/10 bps shown by some third-party lists. `factory` is the router's own factory() result, recorded
+ * so the fork suite can detect a router/config mismatch before any trade is built.
  *
  * `enabled: false` DEXes are kept in the file for auditability but are excluded from the scanner and
  * cannot be selected with --first/--second. `disabledReason` records why. The scanner additionally
  * drops individual pools whose USD liquidity is below `minPoolLiquidityUsd` (read live from the Aave
  * oracle; 8 decimals, USD base currency on every configured market).
+ *
+ * Venue compatibility rules (enforced by contracts/FlashLoanArbitrage.sol and the fork suite):
+ *   - V2 venues must expose swapExactTokensForTokens(uint256,uint256,address[],address,uint256), report
+ *     the configured factory from router.factory() and WETH() == wrappedNative, and charge one uniform
+ *     fee on every pair (checked against router.getAmountsOut()).
+ *   - V3 venues must expose SwapRouter02's 7-field exactInputSingle(...uint160) (NO deadline field),
+ *     report the configured factory from router.factory(), list every configured fee tier with
+ *     feeAmountTickSpacing(fee) > 0, and provide a QuoterV2-compatible quoter.
+ *   - SushiSwap V3 is deliberately not listed: its official routers (e.g. Ethereum
+ *     0x2E6cd2d30aa43f40aa81619ff4b6E0a41479B13F, BSC 0x909662a99605382dB1E8d69cc1f182bb577d9038) expose
+ *     the 8-field exactInputSingle with a deadline, which the contract's ISwapRouter02 call cannot use.
+ *   - Every token used in a configured pair must be an active, non-paused Aave V3 reserve with flash
+ *     loans enabled and non-zero aToken liquidity (verified live). Frozen reserves (Ethereum UNI/CRV,
+ *     BSC CAKE) still allow flash loans while active + flashLoanEnabled are set. AAVE on Ethereum has
+ *     flash loans disabled, so it is not listed; BSC BUSD is inactive and is not used in any pair.
  */
 
 /**
  * Balancer V2 canonical deployment, identical on every configured network.
- * Verified live on Ethereum, BSC, Polygon, Arbitrum and Sepolia:
+ * Verified live on Ethereum, BSC, Polygon, Arbitrum, Base and Sepolia:
  *   - Vault has code and Vault.getProtocolFeesCollector() == protocolFeesCollector
  *   - collector.vault() == Vault and collector.getFlashLoanFeePercentage() is readable
  *   - the flash-loan fee is an 18-decimal fixed-point percentage capped at 1% by the Vault
- * The fee is read again at runtime by src/chain.js; never assume it is zero.
+ * The fee is read again at runtime by src/chain.js; never assume it is zero (it was 0% on every
+ * configured chain at verification time, including Base).
  */
 const BALANCER_V2 = {
   vault: '0xBA12222222228d8Ba445958a75a0704d566BF2C8',
@@ -38,6 +54,9 @@ const NETWORKS = {
     nativeSymbol: 'ETH',
     wrappedNative: '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2',
     explorerTx: 'https://etherscan.io/tx/',
+    explorerAddress: 'https://etherscan.io/address/',
+    explorerBlock: 'https://etherscan.io/block/',
+    explorerName: 'Etherscan',
     aave: {
       pool: '0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2',
       addressesProvider: '0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e',
@@ -51,12 +70,32 @@ const NETWORKS = {
       USDT: { address: '0xdAC17F958D2ee523a2206206994597C13D831ec7', decimals: 6 },
       DAI: { address: '0x6B175474E89094C44Da98b954EedeAC495271d0F', decimals: 18 },
       WBTC: { address: '0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599', decimals: 8 },
+      // Verified live on Aave V3 Ethereum: active, not paused, flash loans enabled, aToken liquidity
+      // ~6.7M LINK. Symbol/decimals checked on-chain.
+      LINK: { address: '0x514910771AF9Ca656af840dff83E8264EcF986CA', decimals: 18 },
+      // Verified live: active and flash-loan enabled (~340k UNI aToken liquidity). The reserve is
+      // frozen for supply/borrow; Aave V3 flash loans only require active + flashLoanEnabled.
+      UNI: { address: '0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984', decimals: 18 },
+      // Verified live: active and flash-loan enabled (~1.29M CRV aToken liquidity); frozen like UNI.
+      CRV: { address: '0xD533a949740bb3306d119CC777fa900bA034cd52', decimals: 18 },
     },
     pairs: [
       ['WETH', 'USDC'],
       ['WETH', 'USDT'],
       ['WETH', 'DAI'],
       ['WETH', 'WBTC'],
+      // Wrapped-native pairs so gas can be quoted in the borrowed asset (see src/real.js).
+      // Pool depth at verification (all above the $10k floor): WETH/LINK - Uniswap V2 ~$822k,
+      // SushiSwap ~$16k, Uniswap V3 0.05% ~$431k / 0.30% ~$13.4M; WETH/UNI - Uniswap V2 ~$2.2M,
+      // SushiSwap ~$22k, Uniswap V3 0.05% ~$1.4M / 0.30% ~$10.3M / 1% ~$2.7M; WETH/CRV - Uniswap V2
+      // ~$54k, Uniswap V3 0.30% ~$98k / 1% ~$39k (SushiSwap ~$7.9k is below the floor and filtered).
+      ['WETH', 'LINK'],
+      ['WETH', 'UNI'],
+      ['WETH', 'CRV'],
+      // Stablecoin bridge: closes the WETH/USDC/USDT/WETH triangle for multi-hop cycles.
+      // Verified live: 5 pools above the $10k floor - Uniswap V2, Uniswap V3 0.01% / 0.05% / 0.30%
+      // and PancakeSwap V3 0.01% (SushiSwap ~$1.3k and Uniswap V3 1% are filtered).
+      ['USDC', 'USDT'],
     ],
     // Minimum pool depth for the scanner, in USD. Verified against live reserves: the disabled
     // DEXes below are far under this on every configured pair.
@@ -100,6 +139,21 @@ const NETWORKS = {
           quoter: '0x61fFE014bA17989E743c5F6cB21bF9697530B21e', // QuoterV2
           feeTiers: [100, 500, 3000, 10000],
         },
+        // Verified live on Ethereum: router bytecode contains the 7-field SwapRouter02 selector and
+        // router.factory() == 0x0BFbCF9f...; QuoterV2 bytecode contains
+        // quoteExactInputSingle((address,address,uint256,uint24,uint160)). feeAmountTickSpacing:
+        // 100->1, 500->10, 2500->50, 10000->200. Pools above the $10k floor at verification:
+        // WETH/USDC 0.01% ~$122k, 0.05% ~$105k; WETH/USDT 0.01% ~$50k, 0.05% ~$71k;
+        // WETH/WBTC 0.25% ~$79k (WETH/DAI has no pool above the floor; WETH/LINK 0.25% ~$2.7k filtered).
+        {
+          id: 'pancakeswap-v3',
+          name: 'PancakeSwap V3',
+          version: 3,
+          router: '0x13f4EA83D0bd40E75C8222255bc855a974568Dd4', // SwapRouter02
+          factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865',
+          quoter: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997', // QuoterV2
+          feeTiers: [100, 500, 2500, 10000],
+        },
       ],
     },
   },
@@ -112,6 +166,9 @@ const NETWORKS = {
     nativeSymbol: 'BNB',
     wrappedNative: '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c',
     explorerTx: 'https://bscscan.com/tx/',
+    explorerAddress: 'https://bscscan.com/address/',
+    explorerBlock: 'https://bscscan.com/block/',
+    explorerName: 'BscScan',
     aave: {
       pool: '0x6807dc923806fE8Fd134338EABCA509979a7e0cB',
       addressesProvider: '0xff75B6da14FfbbfD355Daf7a2731456b3562Ba6D',
@@ -123,15 +180,26 @@ const NETWORKS = {
       WBNB: { address: '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c', decimals: 18 },
       USDT: { address: '0x55d398326f99059fF775485246999027B3197955', decimals: 18 },
       USDC: { address: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d', decimals: 18 },
-      BUSD: { address: '0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56', decimals: 18 },
+      BUSD: { address: '0xe9e7CEA3DedcA5984780Bafc599bD69ADd087D56', decimals: 18 }, // inactive on Aave V3; unused in pairs
       BTCB: { address: '0x7130d2A12B9BCbFAe4f2634d864A1Ee1Ce3Ead9c', decimals: 18 },
       ETH: { address: '0x2170Ed0880ac9A755fd29B2688956BD959F933F8', decimals: 18 },
+      // Verified live on Aave V3 BSC: active, flash-loan enabled, ~259k CAKE aToken liquidity and an
+      // oracle price. The reserve is frozen for supply/borrow, which does not block flash loans.
+      // On-chain symbol() returns "Cake" (recorded in the fork suite SYMBOL_ALIASES).
+      CAKE: { address: '0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82', decimals: 18 },
     },
     pairs: [
       ['WBNB', 'USDT'],
       ['WBNB', 'USDC'],
       ['WBNB', 'BTCB'],
       ['WBNB', 'ETH'],
+      // Pool depth at verification (above the $10k floor): PancakeSwap V2 ~$13.9M, PancakeSwap V3
+      // 0.25% ~$3.1M / 0.05% ~$630k, Biswap 0.20% ~$46k, ApeSwap 0.20% ~$17k. SushiSwap (~$198) and
+      // Uniswap V3 0.30% (~$7k) are below the floor and filtered by the scanner.
+      ['WBNB', 'CAKE'],
+      // Stablecoin bridge: closes the WBNB/USDC/USDT/WBNB triangle for multi-hop cycles.
+      // Verified live: 5 pools above the $10k floor (PancakeSwap V2/V3, Biswap and more).
+      ['USDC', 'USDT'],
     ],
     minPoolLiquidityUsd: 10000,
     dexes: [
@@ -148,6 +216,25 @@ const NETWORKS = {
         router: '0x3a6d8cA21D1CF76F653A67577FA0D27453350dD8',
         factory: '0x858E3312ed3A876947EA49d572A7C42DE08af7EE',
         // Verified with router.getAmountsOut(): Biswap takes 0.20% (20 bps) on every configured pair.
+        feeBps: 20,
+      },
+      {
+        id: 'sushiswap',
+        name: 'SushiSwap',
+        router: '0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506',
+        factory: '0xc35DADB65012eC5796536bD9864eD8773aBc74C4',
+        // Verified live: standard V2 selector, factory()/WETH() match, getAmountsOut() implies 30 bps
+        // on every configured pair (WBNB/USDT ~$33k and WBNB/USDC ~$26k are above the floor).
+        feeBps: 30,
+      },
+      {
+        id: 'apeswap',
+        name: 'ApeSwap',
+        router: '0xcF0feBd3f17CEf5b47b0cD257aCf6025c5BFf3b7',
+        factory: '0x0841BD0B734E4F5853f0dD8d7Ea041c241fb0Da6',
+        // Verified live: standard V2 selector, factory()/WETH() match, getAmountsOut() implies 20 bps
+        // at several trade sizes on every configured pair. Above the floor: WBNB/BTCB ~$135k,
+        // WBNB/ETH ~$47k, WBNB/CAKE ~$17k (WBNB/USDT ~$3k and WBNB/USDC ~$0.2k are filtered).
         feeBps: 20,
       },
       {
@@ -174,6 +261,20 @@ const NETWORKS = {
           quoter: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997', // QuoterV2
           feeTiers: [100, 500, 2500, 10000],
         },
+        // Verified live: official Uniswap V3 BNB deployment. router bytecode contains the 7-field
+        // SwapRouter02 selector, router.factory() == factory, and the QuoterV2 selector is present.
+        // feeAmountTickSpacing: 100->1, 500->10, 3000->60, 10000->200. Pools above the $10k floor at
+        // verification: WBNB/USDT 0.01% ~$339k, 0.05% ~$2.3M, 0.30% ~$125k, 1% ~$76k; WBNB/USDC 0.01%
+        // ~$18k; WBNB/BTCB 0.05% ~$1.6M; WBNB/ETH 0.05% ~$1.5M, 0.30% ~$94k (WBNB/CAKE ~$7k filtered).
+        {
+          id: 'uniswap-v3',
+          name: 'Uniswap V3',
+          version: 3,
+          router: '0xB971eF87ede563556b2ED4b1C0b0019111Dd85d2', // SwapRouter02
+          factory: '0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7',
+          quoter: '0x78D78E420Da98ad378D7799bE8f4AF69033EB077', // QuoterV2
+          feeTiers: [100, 500, 3000, 10000],
+        },
       ],
     },
   },
@@ -186,6 +287,9 @@ const NETWORKS = {
     nativeSymbol: 'POL',
     wrappedNative: '0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270',
     explorerTx: 'https://polygonscan.com/tx/',
+    explorerAddress: 'https://polygonscan.com/address/',
+    explorerBlock: 'https://polygonscan.com/block/',
+    explorerName: 'PolygonScan',
     aave: {
       pool: '0x794a61358D6845594F94dc1DB02A252b5b4814aD',
       addressesProvider: '0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb',
@@ -206,6 +310,11 @@ const NETWORKS = {
       ['WPOL', 'USDT'],
       ['WPOL', 'WETH'],
       ['WPOL', 'WBTC'],
+      // Stablecoin bridge: closes the WPOL/USDC/USDT/WPOL triangle for multi-hop cycles.
+      // Verified live: one pool above the $10k floor - Uniswap V3 0.01% (~$379k). QuickSwap,
+      // SushiSwap, ApeSwap and the wider Uniswap V3 tiers are below the floor and filtered, so this
+      // pair scans as a single venue; it still works as a cycle bridge hop.
+      ['USDC', 'USDT'],
     ],
     minPoolLiquidityUsd: 10000,
     dexes: [
@@ -222,6 +331,16 @@ const NETWORKS = {
         router: '0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506',
         factory: '0xc35DADB65012eC5796536bD9864eD8773aBc74C4',
         feeBps: 30,
+      },
+      {
+        id: 'apeswap',
+        name: 'ApeSwap',
+        router: '0xC0788A3aD43d79aa53B09c2EaCc313A787d1d607',
+        factory: '0xCf083Be4164828f00cAE704EC15a36D711491284',
+        // Verified live: standard V2 selector, factory()/WETH() match, getAmountsOut() implies 20 bps
+        // at several trade sizes (ApeSwap Polygon charges 0.20%). Above the floor at verification:
+        // WPOL/WETH ~$28k, WPOL/USDT ~$21k, WPOL/WBTC ~$11k; WPOL/USDC and WPOL/DAI are filtered.
+        feeBps: 20,
       },
     ],
     // Verified live: SwapRouter02/factory/QuoterV2 addresses match Ethereum mainnet and quotes work.
@@ -248,6 +367,9 @@ const NETWORKS = {
     nativeSymbol: 'ETH',
     wrappedNative: '0x82aF49447D8a07e3bd95BD0d56f35241523fBab1',
     explorerTx: 'https://arbiscan.io/tx/',
+    explorerAddress: 'https://arbiscan.io/address/',
+    explorerBlock: 'https://arbiscan.io/block/',
+    explorerName: 'Arbiscan',
     aave: {
       pool: '0x794a61358D6845594F94dc1DB02A252b5b4814aD',
       addressesProvider: '0xa97684ead0e402dC232d5A977953DF7ECBaB3CDb',
@@ -261,12 +383,25 @@ const NETWORKS = {
       USDT: { address: '0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9', decimals: 6 }, // on-chain symbol is USD₮0
       WBTC: { address: '0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f', decimals: 8 },
       DAI: { address: '0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1', decimals: 18 },
+      // Verified live on Aave V3 Arbitrum: active, not paused, flash-loan enabled, non-zero aToken
+      // liquidity (~17.2M ARB and ~236k LINK) and oracle prices. Symbol/decimals checked on-chain.
+      ARB: { address: '0x912CE59144191C1204E64559FE8253a0e49E6548', decimals: 18 },
+      LINK: { address: '0xf97f4df75117a78c1A5a0DBb814Af92458539FB4', decimals: 18 },
     },
     pairs: [
       ['WETH', 'USDC'],
       ['WETH', 'USDT'],
       ['WETH', 'WBTC'],
       ['WETH', 'DAI'],
+      // Pool depth at verification (above the $10k floor): WETH/ARB - Uniswap V3 0.05% ~$1.2M,
+      // 0.30% ~$98k, 1% ~$62k, SushiSwap ~$15k (PancakeSwap V3 0.01% ~$7.7k is filtered); WETH/LINK -
+      // Uniswap V3 0.05% ~$171k / 0.30% ~$662k, SushiSwap ~$22k (PancakeSwap V3 ~$5.4k is filtered).
+      ['WETH', 'ARB'],
+      ['WETH', 'LINK'],
+      // Stablecoin bridge: closes the WETH/USDC/USDT/WETH triangle for multi-hop cycles.
+      // Verified live: 3 pools above the $10k floor - Uniswap V3 0.01% / 0.05% and PancakeSwap V3
+      // 0.01% (SushiSwap and the wider Uniswap V3 tiers are filtered).
+      ['USDC', 'USDT'],
     ],
     minPoolLiquidityUsd: 10000,
     dexes: [
@@ -300,6 +435,115 @@ const NETWORKS = {
           factory: '0x1F98431c8aD98523631AE4a59f267346ea31F984',
           quoter: '0x61fFE014bA17989E743c5F6cB21bF9697530B21e', // QuoterV2
           feeTiers: [100, 500, 3000, 10000],
+        },
+        // Verified live on Arbitrum: router bytecode contains the 7-field SwapRouter02 selector and
+        // router.factory() == 0x0BFbCF9f...; QuoterV2 selector is present. feeAmountTickSpacing:
+        // 100->1, 500->10, 2500->50, 10000->200. Pools above the $10k floor at verification:
+        // WETH/USDC 0.01% ~$153k, 0.05% ~$504k; WETH/USDT 0.01% ~$51k, 0.05% ~$175k;
+        // WETH/WBTC 0.01% ~$558k, 0.05% ~$45k (WETH/ARB, WETH/LINK and WETH/DAI pools are filtered).
+        {
+          id: 'pancakeswap-v3',
+          name: 'PancakeSwap V3',
+          version: 3,
+          router: '0x32226588378236Fd0c7c4053999F88aC0e5cAc77', // SwapRouter02
+          factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865',
+          quoter: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997', // QuoterV2
+          feeTiers: [100, 500, 2500, 10000],
+        },
+      ],
+    },
+  },
+
+  // ---------------------------------------------------------------------------------------------
+  // Base (chain 8453) - the default network for the desktop live-trading flow.
+  //   - Tokens: symbol()/decimals() on-chain (WETH 18, USDC 6, cbBTC 8, cbETH 18, EURC 6). All are
+  //     active, non-paused Aave V3 Base reserves with flash loans enabled (verified live: WETH
+  //     ~$28M, USDC ~$25M, cbBTC ~$159M, cbETH ~$104M aToken liquidity; EURC active). Aave premium
+  //     is 5 bps like every other market.
+  //   - Aave V3: addressesProvider.getPool() == POOL and POOL.ADDRESSES_PROVIDER() == provider.
+  //   - Uniswap V2: router.factory() == factory, router.WETH() == wrappedNative, factory.getPair()
+  //     non-zero for all configured pairs, and getAmountsOut matches a uniform 30 bps fee exactly.
+  //   - Uniswap V3 + PancakeSwap V3: SwapRouter02 7-field selector (0x04e45aaf) in router bytecode,
+  //     router.factory() == configured factory, feeAmountTickSpacing() > 0 for every configured
+  //     tier, and QuoterV2 quoteExactInputSingle returns a sane price for every pair/tier.
+  //   - Balancer V2 IS deployed on Base at the canonical Vault address. Verified live: Vault has
+  //     code, getProtocolFeesCollector() returns the canonical collector and the flash-loan fee is
+  //     0%. Base Vault balances at verification: USDC ~$52k, WETH ~21, cbBTC ~0.02. Earlier notes
+  //     claiming there was no Base deployment were wrong.
+  //   - SushiSwap V2 has no usable Base deployment (the candidate routers revert or have no code),
+  //     so the audited V2 list has one entry; venue coverage comes from the two V3 factories.
+  // ---------------------------------------------------------------------------------------------
+  base: {
+    id: 'base',
+    label: 'Base',
+    chainId: 8453,
+    defaultRpc: 'https://base-rpc.publicnode.com',
+    nativeSymbol: 'ETH',
+    wrappedNative: '0x4200000000000000000000000000000000000006',
+    explorerTx: 'https://basescan.org/tx/',
+    explorerAddress: 'https://basescan.org/address/',
+    explorerBlock: 'https://basescan.org/block/',
+    explorerName: 'Basescan',
+    aave: {
+      pool: '0xA238Dd80C259a72e81d7e4664a9801593F98d1c5',
+      addressesProvider: '0xe20fCBdBfFC4Dd138cE8b2E6FBb6CB49777ad64D',
+      premiumBps: 5, // 0.05% Aave V3 flash loan premium
+    },
+    // Canonical Balancer V2 deployment on Base; verified live (see BALANCER_V2 above).
+    balancer: { ...BALANCER_V2 },
+    tokens: {
+      WETH: { address: '0x4200000000000000000000000000000000000006', decimals: 18 },
+      USDC: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', decimals: 6 },
+      // Symbol is cbBTC; config keys are uppercase because findToken() normalises to uppercase.
+      CBBTC: { address: '0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf', decimals: 8 },
+      CBETH: { address: '0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22', decimals: 18 },
+      EURC: { address: '0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42', decimals: 6 },
+    },
+    // Core star around WETH plus cbBTC, with cbETH and EURC legs that were surveyed live
+    // (WETH/cbETH, USDC/EURC and WETH/AAVE pools exist above the $10k floor on supported venues;
+    // sampled gaps ~0.003%-0.01%, usually below fees). Pool depth at verification: WETH/USDC -
+    // Uniswap V2 ~$526k USDC side, Uniswap V3 0.01%/0.05%/0.30%, PancakeSwap V3 0.01%/0.05%;
+    // WETH/CBBTC, USDC/CBBTC, WETH/CBETH and USDC/EURC on the configured venues (thin tiers are
+    // filtered by the scanner).
+    pairs: [
+      ['WETH', 'USDC'],
+      ['WETH', 'CBBTC'],
+      ['USDC', 'CBBTC'],
+      ['WETH', 'CBETH'],
+      ['USDC', 'EURC'],
+    ],
+    minPoolLiquidityUsd: 10000,
+    dexes: [
+      {
+        id: 'uniswap-v2',
+        name: 'Uniswap V2',
+        router: '0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24',
+        factory: '0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6',
+        feeBps: 30,
+      },
+    ],
+    // Verified live: SwapRouter02.factory() matches on both venues, the 7-field exactInputSingle
+    // selector is present in both routers' bytecode, every tier below reports a tick spacing, and
+    // QuoterV2 quotes each configured pair at every tier.
+    v3: {
+      dexes: [
+        {
+          id: 'uniswap-v3',
+          name: 'Uniswap V3',
+          version: 3,
+          router: '0x2626664c2603336E57B271c5C0b26F421741e481', // SwapRouter02
+          factory: '0x33128a8fC17869897dcE68Ed026d694621f6FDfD',
+          quoter: '0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a', // QuoterV2
+          feeTiers: [100, 500, 3000, 10000],
+        },
+        {
+          id: 'pancakeswap-v3',
+          name: 'PancakeSwap V3',
+          version: 3,
+          router: '0x678Aa4bF4E210cf2166753e054d5b7c31cc7fa86', // SwapRouter02
+          factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865',
+          quoter: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997', // QuoterV2
+          feeTiers: [100, 500, 2500, 10000],
         },
       ],
     },
@@ -348,6 +592,9 @@ const NETWORKS = {
     minPoolLiquidityUsd: 0,
     pairs: [
       ['WETH', 'USDC'],
+      // Bridge pair: closes the WETH/USDC/USDT/WETH triangle for multi-hop cycles.
+      // Verified live: Uniswap V2, Uniswap V3 0.01% and 0.30% pools with non-zero reserves.
+      ['WETH', 'USDT'],
       ['USDC', 'USDT'],
       ['USDC', 'DAI'],
       ['USDT', 'LINK'],
@@ -392,7 +639,9 @@ const NETWORKS = {
   },
 };
 
-const DEFAULT_NETWORK = 'ethereum';
+// Default live target for the CLI and the desktop app (scan mode, live trading). Sepolia stays
+// explicitly selectable for testnet practice.
+const DEFAULT_NETWORK = 'base';
 
 function getNetwork(name) {
   const key = String(name || DEFAULT_NETWORK).toLowerCase();

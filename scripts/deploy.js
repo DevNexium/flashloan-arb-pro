@@ -4,8 +4,9 @@
 /**
  * Deploys FlashLoanArbitrage to the configured network.
  *
- *   node scripts/deploy.js --network ethereum            -> dry run (no key needed, shows what would happen)
- *   node scripts/deploy.js --network ethereum --execute  -> real deployment (CONFIRM_REAL=yes + PRIVATE_KEY required)
+ *   node scripts/deploy.js --network base            -> dry run (no key needed, shows what would happen)
+ *   node scripts/deploy.js --network base --execute  -> real deployment (CONFIRM_REAL=yes + PRIVATE_KEY required)
+ *   Default network is Base; ethereum, bsc, polygon, arbitrum, sepolia are also accepted.
  *
  * The contract owner is the deploying wallet (msg.sender in the constructor).
  */
@@ -45,7 +46,7 @@ function parseFlags(argv) {
 async function main(argv = []) {
   const flags = parseFlags(argv);
   if (flags.help) {
-    console.log('Usage: node scripts/deploy.js [--network ethereum|bsc|polygon|arbitrum] [--rpc <url>] [--execute]');
+    console.log('Usage: node scripts/deploy.js [--network base|ethereum|bsc|polygon|arbitrum|sepolia] [--rpc <url>] [--execute]');
     console.log('Deploys FlashLoanArbitrage.sol. Dry run unless --execute is passed (needs CONFIRM_REAL=yes + PRIVATE_KEY).');
     return;
   }

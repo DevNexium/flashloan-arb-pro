@@ -24,6 +24,9 @@ test('route graph adapter maps actual pools and never invents liquidity', async 
   assert.equal(graph.edges.length, 5);
   assert.equal(graph.nodes.find((node) => node.label === 'Uniswap V2').liquidity, undefined);
   assert.equal(graph.nodes.find((node) => node.label === 'Uniswap V3').liquidity, 123450);
+  assert.equal(graph.nodes.find((node) => node.label === 'Uniswap V2').sub, 'V2 · 0.30%');
+  assert.equal(graph.nodes.find((node) => node.label === 'Uniswap V3').sub, 'V3 · 0.05%');
+  assert.equal(graph.edges[0].kind, 'flash');
   assert.match(graph.summary, /no executable route plan/);
 });
 

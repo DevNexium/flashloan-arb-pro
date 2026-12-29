@@ -48,7 +48,7 @@ test('listNetworks exposes every configured network (incl. Sepolia) with pairs, 
   const networks = backend.listNetworks();
   assert.deepEqual(
     networks.map((n) => n.id),
-    ['ethereum', 'bsc', 'polygon', 'arbitrum', 'sepolia']
+    ['ethereum', 'bsc', 'polygon', 'arbitrum', 'base', 'sepolia']
   );
   for (const net of networks) {
     assert.ok(net.label.length > 0);
@@ -66,7 +66,7 @@ test('listNetworks exposes every configured network (incl. Sepolia) with pairs, 
   assert.equal(sepolia.chainId, 11155111);
   assert.equal(sepolia.testnet, true);
   assert.equal(sepolia.rpc, resolveRpc(SEPOLIA));
-  assert.deepEqual(sepolia.pairs, ['WETH/USDC', 'USDC/USDT', 'USDC/DAI', 'USDT/LINK', 'DAI/AAVE']);
+  assert.deepEqual(sepolia.pairs, ['WETH/USDC', 'WETH/USDT', 'USDC/USDT', 'USDC/DAI', 'USDT/LINK', 'DAI/AAVE']);
   assert.deepEqual(sepolia.tokens, ['WETH', 'USDC', 'USDT', 'DAI', 'WBTC', 'LINK', 'AAVE']);
   assertPlainJson(networks, 'networks');
 });
@@ -582,17 +582,51 @@ test('scanReal rejects a borrow asset that is not part of the selected pairs', a
 });
 
 test('scanReal and listNetworks include V3 venues/pools without treating null V2 reserves as BigInt', async () => {
-  const { allDexes, enabledV3Dexes } = require('../src/config');
+  const { NETWORKS, allDexes, enabledDexes, enabledV3Dexes } = require('../src/config');
   const networks = backend.listNetworks();
   const eth = networks.find((n) => n.id === 'ethereum');
   const ethConfig = getNetwork('ethereum');
-  const v3Tiers = enabledV3Dexes(ethConfig).flatMap((d) => d.feeTiers);
-  const displayedV3 = eth.dexes.filter((d) => d.id === 'uniswap-v3');
+  const v3Configs = enabledV3Dexes(ethConfig);
+  const v3Tiers = v3Configs.flatMap((d) => d.feeTiers);
+  const displayedV3 = eth.dexes.filter((d) => v3Configs.some((v) => v.id === d.id));
   assert.equal(displayedV3.length, v3Tiers.length);
-  assert.ok(displayedV3.some((d) => d.feePct === '0.05'));
-  assert.ok(displayedV3.some((d) => d.feePct === '0.30'));
+  assert.ok(displayedV3.some((d) => d.id === 'uniswap-v3' && d.feePct === '0.05'));
+  assert.ok(displayedV3.some((d) => d.id === 'uniswap-v3' && d.feePct === '0.30'));
+  assert.ok(displayedV3.some((d) => d.id === 'pancakeswap-v3' && d.feePct === '0.25'));
+  assert.ok(displayedV3.some((d) => d.id === 'pancakeswap-v3' && d.feePct === '1.00'));
   assert.ok(!eth.dexes.some((d) => d.id === 'shibaswap'), 'disabled DEXes are not advertised as tradable');
   assert.ok(allDexes(ethConfig).some((d) => d.id === 'uniswap-v3'));
+  // Every network advertises exactly its enabled V2 venues plus one entry per enabled V3 fee tier.
+  for (const cfg of Object.values(NETWORKS)) {
+    const listed = networks.find((n) => n.id === cfg.id);
+    const expectedDexes = enabledDexes(cfg).length + enabledV3Dexes(cfg).reduce((n, d) => n + d.feeTiers.length, 0);
+    assert.equal(listed.dexes.length, expectedDexes, `${cfg.id}: advertised DEX entries must match enabled venues/tiers`);
+  }
+  // The pool/venue expansion reaches the desktop backend (and therefore the UI selects/chips)
+  // through src/config.js without any app-side list to update.
+  const byId = Object.fromEntries(networks.map((n) => [n.id, n]));
+  for (const pair of ['WETH/LINK', 'WETH/UNI', 'WETH/CRV']) {
+    assert.ok(byId.ethereum.pairs.includes(pair), `ethereum: desktop list is missing ${pair}`);
+  }
+  for (const token of ['LINK', 'UNI', 'CRV']) {
+    assert.ok(byId.ethereum.tokens.includes(token), `ethereum: desktop list is missing ${token}`);
+  }
+  assert.ok(byId.ethereum.dexes.some((d) => d.id === 'pancakeswap-v3' && d.feePct === '0.25'));
+  assert.ok(byId.bsc.pairs.includes('WBNB/CAKE'));
+  assert.ok(byId.bsc.tokens.includes('CAKE'));
+  assert.ok(byId.bsc.dexes.some((d) => d.id === 'sushiswap' && d.feePct === '0.30'));
+  assert.ok(byId.bsc.dexes.some((d) => d.id === 'apeswap' && d.feePct === '0.20'));
+  assert.ok(byId.bsc.dexes.some((d) => d.id === 'uniswap-v3' && d.feePct === '0.30'));
+  assert.ok(!byId.bsc.dexes.some((d) => d.id === 'bakery'), 'disabled BSC venue must not be advertised');
+  for (const pair of ['WETH/ARB', 'WETH/LINK']) {
+    assert.ok(byId.arbitrum.pairs.includes(pair), `arbitrum: desktop list is missing ${pair}`);
+  }
+  for (const token of ['ARB', 'LINK']) {
+    assert.ok(byId.arbitrum.tokens.includes(token), `arbitrum: desktop list is missing ${token}`);
+  }
+  assert.ok(byId.arbitrum.dexes.some((d) => d.id === 'pancakeswap-v3' && d.feePct === '0.25'));
+  assert.ok(!byId.arbitrum.dexes.some((d) => d.id === 'camelot'), 'disabled Camelot must not be advertised');
+  assert.ok(byId.polygon.dexes.some((d) => d.id === 'apeswap' && d.feePct === '0.20'));
 
   const v3Row = {
     pair: 'WETH/USDC',
@@ -659,6 +693,132 @@ test('scanReal and listNetworks include V3 venues/pools without treating null V2
   assert.equal(scan.results[0].pools[1].reserveXHuman, '1,000');
   assert.equal(scan.results[0].plan.firstDex, 'Uniswap V3 0.05%');
   assertPlainJson(scan, 'V3 scan view');
+});
+
+test('scanReal enriches a multi-hop cycle row without needing a configured pair', async () => {
+  const E8 = 10n ** 8n;
+  const cycleRow = {
+    cycle: true,
+    pair: 'WETH \u2192 USDC \u2192 WBTC \u2192 WETH',
+    base: 'WETH',
+    quote: 'USDC',
+    blockNumber: 21_000_000,
+    direction: 'X',
+    flashAsset: 'WETH',
+    otherAsset: 'USDC',
+    path: ['WETH', 'USDC', 'WBTC', 'WETH'],
+    hops: 3,
+    pools: [
+      { dex: 'Uniswap V2', dexId: 'uniswap-v2', version: 2, pair: '0xpa', hop: 'WETH \u2192 USDC', tokenX: 'WETH', tokenY: 'USDC', reserveX: 1000n * E18, reserveY: 3_000_000n * E6, liquidityUsd: 6_000_000, price: 3000, feeBps: 30 },
+      { dex: 'SushiSwap', dexId: 'sushiswap', version: 2, pair: '0xpb', hop: 'USDC \u2192 WBTC', tokenX: 'USDC', tokenY: 'WBTC', reserveX: 90_000_000n * E6, reserveY: 1000n * E8, liquidityUsd: 6_000_000, price: 1.1111111111111111e-5, feeBps: 30 },
+      { dex: 'PancakeSwap V2', dexId: 'pancakeswap-v2', version: 2, pair: '0xpc', hop: 'WBTC \u2192 WETH', tokenX: 'WETH', tokenY: 'WBTC', reserveX: 32_000n * E18, reserveY: 1000n * E8, liquidityUsd: 6_000_000, price: 0.03125, feeBps: 25 },
+    ],
+    priceGapPct: null,
+    flashProvider: 'aave',
+    flashProviderLabel: 'Aave V3',
+    flashLiquidity: 50_000n * E18,
+    flashLiquiditySource: 'aToken liquidity',
+    flashFeePercentage: '50000000000000',
+    flashFeePct: 0.05,
+    maxAmount: 500n * E18,
+    premiumBps: 5,
+    balancerFeePercentage: null,
+    balancerFeeError: null,
+    minLiquidityUsd: 10_000,
+    liquidityFiltered: [],
+    liquidityFilterWarning: null,
+    plan: {
+      direction: 'WETH',
+      amountIn: 10n * E18,
+      out1: 30_000n * E6,
+      out2: (10_018n * E18) / 1000n,
+      premium: 5n * 10n ** 15n,
+      grossProfit: 18n * 10n ** 15n,
+      netProfit: 13n * 10n ** 15n,
+      firstDex: 'Uniswap V2',
+      firstDexId: 'uniswap-v2',
+      firstVersion: 2,
+      firstFeeBps: 30,
+      secondDex: 'PancakeSwap V2',
+      secondDexId: 'pancakeswap-v2',
+      secondVersion: 2,
+      secondFeeBps: 25,
+      hops: 3,
+      cycle: true,
+      path: ['WETH', 'USDC', 'WBTC', 'WETH'],
+      routeLabel: 'Uniswap V2 \u2192 SushiSwap \u2192 PancakeSwap V2',
+      outs: [30_000n * E6, 33_333_333n, (10_018n * E18) / 1000n],
+      legs: [
+        { dex: 'Uniswap V2', dexId: 'uniswap-v2', version: 2, feeBps: 30, tokenIn: 'WETH', tokenOut: 'USDC' },
+        { dex: 'SushiSwap', dexId: 'sushiswap', version: 2, feeBps: 30, tokenIn: 'USDC', tokenOut: 'WBTC' },
+        { dex: 'PancakeSwap V2', dexId: 'pancakeswap-v2', version: 2, feeBps: 25, tokenIn: 'WBTC', tokenOut: 'WETH' },
+      ],
+    },
+    gasPriceWei: 2_000_000_000n,
+    feeMode: 'legacy',
+    baseFeePerGas: 1_000_000_000n,
+    maxFeePerGas: null,
+    maxPriorityFeePerGas: null,
+    gasUnits: 450_000n,
+    gasEstimateSource: 'fallback',
+    gasEstimateError: null,
+    gasNetted: true,
+    gasCostWei: 900_000_000_000_000n,
+    gasCostAsset: 900_000_000_000_000n,
+    gasCostAssetSource: 'wrapped-native',
+    gasCostAssetError: null,
+    netAfterGasWei: 12_100_000_000_000_000n,
+    profitableBeforeGas: true,
+    profitableAfterGas: true,
+    executable: true,
+    incomplete: false,
+    alternatives: [],
+    errors: [],
+  };
+
+  const stub = loadBackendWithFakeReal({
+    scan: async () => [cycleRow],
+    run: async () => {
+      throw new Error('run() must not be called by scanReal');
+    },
+  });
+  const scan = await stub.scanReal({ networkName: 'ethereum', pairs: ['WETH/USDC'] });
+  const cycle = scan.results[0];
+
+  assert.equal(cycle.cycle, true);
+  assert.equal(cycle.pair, 'WETH \u2192 USDC \u2192 WBTC \u2192 WETH');
+  assert.deepEqual(cycle.path, ['WETH', 'USDC', 'WBTC', 'WETH']);
+  assert.equal(cycle.hops, 3);
+  // The path resolves the tokens instead of findPair() throwing on a path label.
+  assert.equal(cycle.base, 'WETH');
+  assert.equal(cycle.quote, 'USDC');
+  assert.equal(cycle.flashAsset, 'WETH');
+  assert.equal(cycle.status, 'profitable');
+  assert.equal(cycle.executable, true);
+  assert.equal(cycle.priceGapText, 'n/a');
+
+  assert.equal(cycle.plan.cycle, true);
+  assert.equal(cycle.plan.hops, 3);
+  assert.equal(cycle.plan.routeLabel, 'Uniswap V2 \u2192 SushiSwap \u2192 PancakeSwap V2');
+  assert.equal(cycle.plan.out1Human, '30,000', 'first hop output is denominated in USDC');
+  assert.equal(cycle.plan.out2Human, '10.018', 'last hop output returns to WETH');
+  assert.equal(cycle.plan.netProfitHuman, '0.013');
+  assert.equal(cycle.plan.legs.length, 3);
+  assert.equal(cycle.plan.legs[1].tokenIn, 'USDC');
+  assert.equal(cycle.plan.legs[1].tokenOut, 'WBTC');
+  assert.equal(cycle.plan.legs[1].outHuman, '0.333333', 'intermediate output uses the hop token decimals');
+  assert.equal(cycle.plan.legs[2].outHuman, '10.018');
+
+  // Each hop's reserves are shown in its own pair's tokens, not the scan's base/quote.
+  assert.deepEqual(cycle.pools.map((p) => `${p.reserveXHuman} ${p.tokenX} / ${p.reserveYHuman} ${p.tokenY}`), [
+    '1,000 WETH / 3,000,000 USDC',
+    '90,000,000 USDC / 1,000 WBTC',
+    '32,000 WETH / 1,000 WBTC',
+  ]);
+  assert.deepEqual(cycle.pools.map((p) => p.hop), ['WETH \u2192 USDC', 'USDC \u2192 WBTC', 'WBTC \u2192 WETH']);
+
+  assert.deepEqual(scan.summary, { pairs: 0, cycles: 1, withPlan: 1, profitable: 1, profitBeforeGas: 0, unprofitable: 0 });
+  assertPlainJson(scan, 'cycle scan view');
 });
 
 test('dryRunReal models a route result, a no-opportunity result and a non-native loss', async () => {
@@ -747,6 +907,7 @@ test('dryRunReal models a route result, a no-opportunity result and a non-native
     firstDexId: 'sushiswap',
     secondDex: 'Uniswap V2',
     secondDexId: 'uniswap-v2',
+    label: 'SushiSwap \u2192 Uniswap V2',
   });
   assert.equal(route.amountHuman, '10');
   assert.equal(route.out1Human, '30,600');
@@ -778,7 +939,7 @@ test('dryRunReal models a route result, a no-opportunity result and a non-native
   assert.deepEqual(none, {
     ok: true,
     reason: 'no-opportunity',
-    network: { id: 'ethereum', label: 'Ethereum', chainId: 1, nativeSymbol: 'ETH', explorerTx: 'https://etherscan.io/tx/', testnet: false },
+    network: { id: 'ethereum', label: 'Ethereum', chainId: 1, nativeSymbol: 'ETH', explorerTx: 'https://etherscan.io/tx/', testnet: false, mode: 'live', tradeEnabled: true },
     pair: 'WETH/USDC',
     directionsChecked: ['WETH', 'USDC'],
     message: 'no trade size is profitable after the flash premium and DEX fees',
@@ -814,6 +975,72 @@ test('dryRunReal models a route result, a no-opportunity result and a non-native
 
   assertPlainJson(route, 'route view');
   assertPlainJson(loss, 'loss view');
+});
+
+test('dryRunReal passes a pinned multi-hop route through and resolves tokens from the path', async () => {
+  const calls = [];
+  const stub = loadBackendWithFakeReal({
+    scan: async () => {
+      throw new Error('scan() must not be called by dryRunReal');
+    },
+    run: async (opts) => {
+      calls.push(opts);
+      return {
+        ok: true,
+        mode: 'real-dry-run',
+        pair: 'WETH \u2192 USDC \u2192 WBTC \u2192 WETH',
+        cycle: true,
+        path: ['WETH', 'USDC', 'WBTC', 'WETH'],
+        hops: 3,
+        flashAsset: 'WETH',
+        direction: 'WETH',
+        route: {
+          first: 'Uniswap V2',
+          firstDexId: 'uniswap-v2',
+          second: 'PancakeSwap V2',
+          secondDexId: 'pancakeswap-v2',
+          label: 'Uniswap V2 \u2192 SushiSwap \u2192 PancakeSwap V2',
+          hops: 3,
+        },
+        amount: (10n * E18).toString(),
+        out1: (30_000n * E6).toString(),
+        out2: ((10_018n * E18) / 1000n).toString(),
+        premium: (5n * 10n ** 15n).toString(),
+        expectedNetProfit: (13n * 10n ** 15n).toString(),
+        minProfit: '0',
+        gasCostWei: '900000000000000',
+        netAfterGasWei: '12100000000000000',
+        premiumBps: 5,
+        blockNumber: 21_000_000,
+        contractAddress: null,
+        executed: false,
+      };
+    },
+  });
+
+  const res = await stub.dryRunReal({ networkName: 'ethereum', route: ' WETH,USDC,WBTC,WETH ' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].route, 'WETH,USDC,WBTC,WETH', 'the route is trimmed before it reaches run()');
+  assert.equal(calls[0].pair, undefined, 'a pinned route must not also pin a pair');
+
+  assert.equal(res.ok, true);
+  assert.equal(res.reason, 'route');
+  assert.equal(res.pair, 'WETH \u2192 USDC \u2192 WBTC \u2192 WETH');
+  assert.equal(res.cycle, true);
+  assert.deepEqual(res.path, ['WETH', 'USDC', 'WBTC', 'WETH']);
+  assert.equal(res.hops, 3);
+  // Tokens come from the path, not from a pair lookup.
+  assert.equal(res.flashAsset, 'WETH');
+  assert.equal(res.otherAsset, 'USDC');
+  assert.equal(res.out1Human, '30,000');
+  assert.equal(res.out2Human, '10.018');
+  assert.equal(res.route.label, 'Uniswap V2 \u2192 SushiSwap \u2192 PancakeSwap V2');
+  assert.equal(res.route.firstDex, 'Uniswap V2');
+  assert.equal(res.route.secondDex, 'PancakeSwap V2');
+  assert.equal(res.expectedNetProfitHuman, '0.013');
+  assert.equal(res.netAfterGasHuman, '0.0121');
+  assert.equal(res.profitableAfterGas, true);
+  assertPlainJson(res, 'cycle dry-run view');
 });
 
 test('dryRunReal only reports profitableAfterGas when gas was actually netted', async () => {
@@ -960,6 +1187,504 @@ test('dryRunReal trusts real.run gasNetted for non-native assets and exposes con
 });
 
 // ---------------------------------------------------------------------------------------------
+// Swap watch manager (startWatch / stopWatch / watchStatus) with an injected watcher module
+// ---------------------------------------------------------------------------------------------
+
+function fakeWatcherModule({ pools = 2, failDiscovery = false } = {}) {
+  const instances = [];
+  class FakeSwapWatcher {
+    constructor(opts) {
+      this.opts = opts;
+      this.handlers = {};
+      this.running = false;
+      this.startedAt = null;
+      this.stopped = null;
+      this.started = false;
+      instances.push(this);
+    }
+    on(event, fn) {
+      (this.handlers[event] ||= []).push(fn);
+      return this;
+    }
+    emit(event, payload) {
+      for (const fn of this.handlers[event] || []) fn(payload);
+    }
+    async start() {
+      this.started = true;
+      this.running = true;
+      this.startedAt = '2026-01-01T00:00:00.000Z';
+    }
+    async stop(reason) {
+      this.running = false;
+      this.stopped = reason;
+      this.emit('stopped', { reason });
+    }
+    status() {
+      return { running: this.running, pools: this.opts.pools.length, swaps: 0, failures: 0, startedAt: this.startedAt, stopReason: this.stopped };
+    }
+  }
+  return {
+    instances,
+    watcherModule: {
+      SwapWatcher: FakeSwapWatcher,
+      async discoverPools() {
+        if (failDiscovery) throw new Error('discovery exploded');
+        return {
+          pools: Array.from({ length: pools }, (_, i) => ({ address: `0xp${i}`, version: 2 })),
+          errors: pools === 0 ? [{ pair: 'WETH/USDC', venue: 'uniswap-v2', error: 'no pair' }] : [],
+        };
+      },
+    },
+  };
+}
+
+test('startWatch discovers pools, starts one watcher and streams events to the callbacks', async () => {
+  const { instances, watcherModule } = fakeWatcherModule();
+  const events = [];
+  const res = await backend.startWatch({
+    networkName: 'ethereum',
+    pairs: ['WETH/USDC'],
+    provider: { fake: true },
+    watcherModule,
+    onSwap: (swap) => events.push(['swap', swap]),
+    onStatus: (status) => events.push(['status', status]),
+    onError: (info) => events.push(['failure', info]),
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.network, 'ethereum');
+  assert.deepEqual(res.pairs, ['WETH/USDC']);
+  assert.equal(res.pools, 2);
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].started, true);
+  assert.equal(instances[0].opts.provider.fake, true, 'the injected provider reaches the watcher');
+
+  // Events emitted by the watcher are forwarded to the callbacks.
+  instances[0].emit('swap', { kind: 'swap', pair: 'WETH/USDC' });
+  instances[0].emit('status', { pools: 2 });
+  instances[0].emit('failure', { failures: 1, message: 'rpc down' });
+  assert.deepEqual(events, [
+    ['swap', { kind: 'swap', pair: 'WETH/USDC' }],
+    ['status', { pools: 2 }],
+    ['failure', { failures: 1, message: 'rpc down' }],
+  ]);
+
+  const status = backend.watchStatus();
+  assert.ok(status);
+  assert.equal(status.network, 'ethereum');
+  assert.equal(status.pools, 2);
+  assert.equal(status.status.running, true);
+  assertPlainJson(status, 'watch status');
+
+  const stop = await backend.stopWatch();
+  assert.equal(stop.ok, true);
+  assert.equal(instances[0].stopped, 'user');
+  assert.equal(backend.watchStatus(), null, 'no watcher after stop');
+  // Stopping twice is a no-op.
+  assert.deepEqual(await backend.stopWatch(), { ok: true, running: false });
+});
+
+test('startWatch replaces a previous watcher instead of running two', async () => {
+  const { instances, watcherModule } = fakeWatcherModule();
+  await backend.startWatch({ networkName: 'ethereum', pairs: ['WETH/USDC'], provider: {}, watcherModule });
+  await backend.startWatch({ networkName: 'ethereum', pairs: ['WETH/USDC'], provider: {}, watcherModule });
+  assert.equal(instances.length, 2);
+  assert.equal(instances[0].stopped, 'user', 'the first watcher was stopped by the second start');
+  assert.equal(instances[1].running, true);
+  await backend.stopWatch();
+});
+
+test('startWatch rejects bad pairs before touching the provider and reports empty discovery', async () => {
+  const { watcherModule } = fakeWatcherModule();
+  let providerTouched = false;
+  const provider = new Proxy({}, { get: () => (providerTouched = true) });
+
+  await assert.rejects(
+    () => backend.startWatch({ networkName: 'ethereum', pairs: ['WETH/NOPE'], provider, watcherModule }),
+    /Unknown|Invalid|NOPE/
+  );
+  assert.equal(providerTouched, false, 'pair validation happens before any RPC access');
+  assert.equal(backend.watchStatus(), null);
+
+  const empty = fakeWatcherModule({ pools: 0 });
+  await assert.rejects(
+    () => backend.startWatch({ networkName: 'ethereum', pairs: ['WETH/USDC'], provider, watcherModule: empty.watcherModule }),
+    /No watchable pools/
+  );
+  assert.equal(backend.watchStatus(), null, 'a failed start leaves no watcher behind');
+});
+
+// ---------------------------------------------------------------------------------------------
+// Opportunity sniper manager (startSniper / stopSniper / sniperStatus)
+// ---------------------------------------------------------------------------------------------
+
+/** Race a promise against a short timer, always clearing the timer so the test process can exit. */
+function waitFor(promise, ms, message) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Minimal SniperEngine stand-in so the backend wiring can be tested without timers or RPC. */
+function fakeSniperModule() {
+  const instances = [];
+  class FakeSniperEngine {
+    constructor(opts) {
+      this.opts = opts;
+      this.handlers = {};
+      this.running = false;
+      this.started = false;
+      this.stopReason = null;
+      instances.push(this);
+    }
+    on(event, fn) {
+      (this.handlers[event] ||= []).push(fn);
+      return this;
+    }
+    emit(event, payload) {
+      for (const fn of this.handlers[event] || []) fn(payload);
+    }
+    async start() {
+      this.started = true;
+      this.running = true;
+    }
+    async stop(reason = 'requested') {
+      if (this.running) {
+        this.running = false;
+        this.stopReason = reason;
+      }
+      this.emit('stopped', { reason: this.stopReason || reason });
+    }
+    status() {
+      return {
+        running: this.running,
+        network: this.opts.networkName,
+        pairs: this.opts.pairs && this.opts.pairs.length ? this.opts.pairs : ['WETH/USDC'],
+        readOnly: true,
+        stopReason: this.stopReason,
+      };
+    }
+  }
+  return { instances, sniperModule: { SniperEngine: FakeSniperEngine } };
+}
+
+/** A `real.scan` pair row shaped like src/real.js (see test/sniper.test.js for the engine tests). */
+function sniperScanRow({ pair, flashAsset, netAfterGasWei, blockNumber = 500 }) {
+  const part = flashAsset === 'WETH' ? 18 : 6;
+  const amountIn = 10n * 10n ** BigInt(part);
+  const netProfit = 10n ** BigInt(part);
+  return {
+    pair,
+    base: pair.split('/')[0],
+    quote: pair.split('/')[1],
+    blockNumber,
+    direction: 'X',
+    flashAsset,
+    pools: [{ dex: 'Uniswap V2' }, { dex: 'SushiSwap' }],
+    priceGapPct: 0.4,
+    flashProvider: 'aave',
+    flashProviderLabel: 'Aave V3',
+    plan: {
+      amountIn: amountIn.toString(),
+      premium: '1',
+      grossProfit: (netProfit + 1n).toString(),
+      netProfit: netProfit.toString(),
+      firstDex: 'Uniswap V2',
+      firstDexId: 'uniswap-v2',
+      secondDex: 'SushiSwap',
+      secondDexId: 'sushiswap',
+      routeLabel: 'Uniswap V2 \u2192 SushiSwap',
+    },
+    gasNetted: true,
+    gasCostWei: 1000n,
+    gasCostAsset: '1',
+    netAfterGasWei: netAfterGasWei === undefined ? netProfit / 2n : netAfterGasWei,
+    profitableBeforeGas: true,
+    profitableAfterGas: true,
+    failed: false,
+  };
+}
+
+test('startSniper forwards engine events, keeps one status snapshot and stopSniper clears it', async () => {
+  const { instances, sniperModule } = fakeSniperModule();
+  const events = [];
+  const res = await backend.startSniper({
+    networkName: 'bsc',
+    pairs: ['WBNB/USDT'],
+    assetSymbol: 'WBNB',
+    intervalMs: 5000,
+    minNetBps: 10,
+    rpcUrl: '  https://bsc.example/rpc  ',
+    sniperModule,
+    onOpportunity: (opp) => events.push(['opportunity', opp]),
+    onStatus: (status) => events.push(['status', status]),
+    onError: (info) => events.push(['failure', info]),
+    onStop: (info) => events.push(['stopped', info]),
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.running, true);
+  assert.equal(res.network, 'bsc');
+  assert.deepEqual(res.pairs, ['WBNB/USDT']);
+  assert.equal(res.readOnly, true);
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].started, true);
+  assert.equal(instances[0].opts.networkName, 'bsc');
+  assert.equal(instances[0].opts.assetSymbol, 'WBNB');
+  assert.equal(instances[0].opts.minNetBps, 10);
+  assert.equal(instances[0].opts.rpcUrl, 'https://bsc.example/rpc', 'surrounding whitespace is trimmed before reaching the engine');
+
+  instances[0].emit('opportunity', { id: '1-1', pair: 'WBNB/USDT', netAfterGasHuman: '0.5' });
+  instances[0].emit('status', { cycles: 1, running: true });
+  instances[0].emit('failure', { failures: 1, message: 'rpc timeout', cycle: 2 });
+  assert.deepEqual(events, [
+    ['opportunity', { id: '1-1', pair: 'WBNB/USDT', netAfterGasHuman: '0.5' }],
+    ['status', { cycles: 1, running: true }],
+    ['failure', { failures: 1, message: 'rpc timeout', cycle: 2 }],
+  ]);
+
+  const status = backend.sniperStatus();
+  assert.ok(status);
+  assert.equal(status.network, 'bsc');
+  assert.equal(status.running, true);
+  assertPlainJson(status, 'sniper status');
+
+  const stop = await backend.stopSniper();
+  assert.equal(stop.ok, true);
+  assert.equal(stop.running, false);
+  assert.equal(stop.status.running, false);
+  assert.equal(instances[0].stopReason, 'user');
+  assert.deepEqual(events[events.length - 1], ['stopped', { reason: 'user' }]);
+  assert.equal(backend.sniperStatus(), null, 'no sniper after an explicit stop');
+  // Stopping twice is a no-op.
+  assert.deepEqual(await backend.stopSniper(), { ok: true, running: false, status: null });
+});
+
+test('startSniper runs the real engine, reports only positive-after-gas rows and passes scan options', async () => {
+  const scanCalls = [];
+  const opportunities = [];
+  const statuses = [];
+  const stops = [];
+  let onOpportunity;
+  const seen = new Promise((resolve) => {
+    onOpportunity = (opp) => {
+      opportunities.push(opp);
+      resolve();
+    };
+  });
+  const rows = [
+    sniperScanRow({ pair: 'WETH/USDC', flashAsset: 'WETH', netAfterGasWei: 10n ** 17n }), // +0.1 WETH after gas
+    sniperScanRow({ pair: 'WETH/CBBTC', flashAsset: 'WETH', netAfterGasWei: -5n }), // loses after gas
+    { ...sniperScanRow({ pair: 'USDC/CBBTC', flashAsset: 'USDC' }), gasNetted: false, netAfterGasWei: null },
+    { ...sniperScanRow({ pair: 'WETH/CBETH', flashAsset: 'WETH' }), failed: true, failureReason: 'RPC timeout' },
+  ];
+  const res = await backend.startSniper({
+    networkName: 'base',
+    pairs: ['WETH/USDC', 'WETH/CBBTC'],
+    maxAmountHuman: '5',
+    minLiquidityUsd: 25000,
+    intervalMs: 600000,
+    scan: async (opts) => {
+      scanCalls.push(opts);
+      return rows;
+    },
+    onOpportunity,
+    onStatus: (st) => statuses.push(st),
+    onStop: (info) => stops.push(info),
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.network, 'base');
+  assert.equal(res.readOnly, true);
+  await waitFor(seen, 3000, 'sniper opportunity event did not arrive');
+  assert.equal(scanCalls.length, 1);
+  assert.deepEqual(scanCalls[0].pairs, ['WETH/USDC', 'WETH/CBBTC']);
+  assert.equal(scanCalls[0].networkName, 'base');
+  assert.equal(scanCalls[0].maxAmountHuman, '5');
+  assert.equal(scanCalls[0].minLiquidityUsd, 25000);
+  assert.equal(scanCalls[0].silent, true);
+  assert.equal(typeof scanCalls[0].shouldCancel, 'function');
+
+  assert.equal(opportunities.length, 1, 'losing, non-netted and failed rows never become opportunities');
+  const opp = opportunities[0];
+  assert.equal(opp.pair, 'WETH/USDC');
+  assert.equal(opp.netAfterGasHuman, '0.1');
+  assert.equal(opp.readOnly, true);
+  assert.deepEqual(opp.stage, {
+    network: 'base',
+    pair: 'WETH/USDC',
+    assetSymbol: 'WETH',
+    amountHuman: '10',
+    minProfitHuman: '0.5',
+    minProfitRaw: (5n * 10n ** 17n).toString(),
+  });
+  assertPlainJson(opp, 'sniper opportunity');
+
+  // The status snapshot after the first cycle is queryable through the backend singleton.
+  const snapshot = backend.sniperStatus();
+  assert.equal(snapshot.running, true);
+  assert.equal(snapshot.cycles, 1);
+  assert.equal(snapshot.opportunities, 1);
+  assert.equal(snapshot.feed.length, 1);
+  assert.equal(snapshot.lastSummary.profitableRows, 1);
+  assert.ok(statuses.length >= 1);
+
+  const stop = await backend.stopSniper();
+  assert.equal(stop.ok, true);
+  assert.equal(stop.status.stopReason, 'user');
+  assert.equal(backend.sniperStatus(), null);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(stops, [{ reason: 'user' }]);
+});
+
+test('startSniper replaces a previous loop but a validation error leaves the running loop alive', async () => {
+  const { instances, sniperModule } = fakeSniperModule();
+  await backend.startSniper({ networkName: 'ethereum', pairs: ['WETH/USDC'], sniperModule });
+  await backend.startSniper({ networkName: 'arbitrum', pairs: ['WETH/USDC'], sniperModule });
+  assert.equal(instances.length, 2);
+  assert.equal(instances[0].stopReason, 'user', 'the first loop was stopped by the second start');
+  assert.equal(instances[1].running, true);
+  assert.equal(backend.sniperStatus().network, 'arbitrum');
+
+  // A bad pair is rejected by the real SniperEngine constructor before the previous loop is stopped.
+  await assert.rejects(
+    () => backend.startSniper({ networkName: 'base', pairs: ['WETH/NOPE'], sniperModule: require('../src/sniper') }),
+    /Unknown|Invalid|NOPE/
+  );
+  assert.equal(instances.length, 2, 'no engine was constructed for the rejected start');
+  assert.equal(instances[1].running, true, 'the healthy loop keeps running after a rejected start');
+  assert.equal(backend.sniperStatus().network, 'arbitrum');
+  await backend.stopSniper();
+});
+
+test('sniperStatus keeps the final circuit-breaker snapshot queryable and masks RPC URLs', async () => {
+  const failures = [];
+  let stoppedInfo = null;
+  const stopped = new Promise((resolve) => {
+    Promise.resolve(
+      backend.startSniper({
+        networkName: 'base',
+        pairs: ['WETH/USDC'],
+        maxConsecutiveFailures: 2,
+        intervalMs: 2000,
+        scan: async () => {
+          throw new Error('could not reach https://mainnet.base.org/v1/SECRET-API-KEY?token=abc');
+        },
+        onError: (info) => failures.push(info),
+        onStop: (info) => {
+          stoppedInfo = info;
+          resolve();
+        },
+      })
+    ).catch((err) => {
+      stoppedInfo = { reason: `start failed: ${err.message}` };
+      resolve();
+    });
+  });
+  await waitFor(stopped, 8000, 'circuit breaker did not trip in time');
+
+  assert.deepEqual(stoppedInfo, { reason: 'circuit-breaker' });
+  assert.equal(failures.length, 2);
+  assert.equal(failures[0].failures, 1);
+  assert.equal(failures[1].failures, 2);
+  assert.ok(!failures[1].message.includes('SECRET-API-KEY'), 'RPC URLs (and their keys) are masked in failure text');
+
+  const snapshot = backend.sniperStatus();
+  assert.ok(snapshot, 'the final snapshot stays queryable after the circuit breaker stops the loop');
+  assert.equal(snapshot.running, false);
+  assert.equal(snapshot.stopReason, 'circuit-breaker');
+  assert.equal(snapshot.cycles, 2);
+  assert.equal(snapshot.scansOk, 0);
+  assert.equal(snapshot.scansFailed, 2);
+  assert.ok(!String(snapshot.lastError).includes('SECRET-API-KEY'));
+  assertPlainJson(snapshot, 'circuit-breaker sniper snapshot');
+
+  const stop = await backend.stopSniper();
+  assert.equal(stop.status.stopReason, 'circuit-breaker');
+  assert.equal(backend.sniperStatus(), null);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Read-only liquidation scan wrapper (scanLiquidations) with an injected scanner module
+// ---------------------------------------------------------------------------------------------
+
+function fakeLiquidationsModule({ fail = false } = {}) {
+  const calls = [];
+  return {
+    calls,
+    liquidationsModule: {
+      async scanLiquidations(opts) {
+        calls.push(opts);
+        if (fail) throw new Error('scanner exploded');
+        opts.onProgress?.({ stage: 'connect' });
+        opts.onProgress?.({ stage: 'estimate' });
+        return {
+          network: opts.networkName,
+          candidates: 1,
+          positions: [],
+          errors: [],
+          caveats: ['read-only'],
+          discovery: null,
+        };
+      },
+    },
+  };
+}
+
+test('scanLiquidations forwards options to the injected scanner and streams progress', async () => {
+  const { calls, liquidationsModule } = fakeLiquidationsModule();
+  const progress = [];
+  const provider = { fake: true };
+  const result = await backend.scanLiquidations({
+    networkName: 'base',
+    provider,
+    liquidationsModule,
+    user: '0x' + '11'.repeat(20),
+    windowBlocks: 500,
+    minHealthFactor: '1.2',
+    maxCandidates: 42,
+    onProgress: (p) => progress.push(p.stage),
+  });
+
+  assert.equal(result.network, 'base');
+  assert.equal(calls.length, 1);
+  const opts = calls[0];
+  assert.equal(opts.networkName, 'base');
+  assert.equal(opts.provider, provider, 'the injected provider reaches the scanner');
+  assert.equal(opts.user, '0x' + '11'.repeat(20));
+  assert.equal(opts.windowBlocks, 500);
+  assert.equal(opts.minHealthFactor, '1.2');
+  assert.equal(opts.maxCandidates, 42);
+  assert.deepEqual(progress, ['connect', 'estimate']);
+  assertPlainJson(result, 'liquidation scan result');
+});
+
+test('scanLiquidations defaults to the configured network and propagates scanner errors', async () => {
+  const ok = fakeLiquidationsModule();
+  const res = await backend.scanLiquidations({ provider: {}, liquidationsModule: ok.liquidationsModule });
+  assert.equal(res.network, 'base', 'no network name falls back to the configured default (Base)');
+
+  const bad = fakeLiquidationsModule({ fail: true });
+  await assert.rejects(
+    () => backend.scanLiquidations({ networkName: 'base', provider: {}, liquidationsModule: bad.liquidationsModule }),
+    /scanner exploded/
+  );
+});
+
+test('scanLiquidations rejects unknown networks before any provider work', async () => {
+  let touched = false;
+  const provider = new Proxy({}, { get: () => (touched = true) });
+  await assert.rejects(
+    () => backend.scanLiquidations({ networkName: 'nope', provider }),
+    /Unknown|Invalid|nope/
+  );
+  assert.equal(touched, false, 'network resolution happens before any RPC access');
+});
+
+// ---------------------------------------------------------------------------------------------
 // Sepolia testnet helpers: fake JSON-RPC provider + fake MetaMask bridge
 // ---------------------------------------------------------------------------------------------
 
@@ -968,6 +1693,7 @@ const IFACE = new ethers.Interface([
   'function owner() view returns (address)',
   'function POOL() view returns (address)',
   'function ADDRESSES_PROVIDER() view returns (address)',
+  'function isRouterAllowed(address) view returns (bool)',
   'function balanceOf(address) view returns (uint256)',
 ]);
 
@@ -975,11 +1701,15 @@ const IFACE = new ethers.Interface([
  * Minimal stand-in for an ethers provider covering exactly what app/backend.js reads:
  * eth_call for the contract / provider / ERC20 views, getCode, getBalance, getBlock, getFeeData,
  * estimateGas, waitForTransaction and getTransactionReceipt. Nothing touches the network.
+ * Defaults to Sepolia; pass `network: 'base'` (or any network id) for another configured network.
  */
 function makeFakeProvider(opts = {}) {
   const receipts = opts.receipts || {};
   const tokenBalances = opts.tokenBalances || {};
   const contractAddress = opts.contractAddress || CONTRACT;
+  const net = opts.network ? getNetwork(opts.network) : SEPOLIA;
+  const routerAddresses = enabledVenues(net).map((d) => d.router.toLowerCase());
+  const disallowed = new Set((opts.disallowedRouters || []).map((r) => String(r).toLowerCase()));
   const calls = [];
   return {
     calls,
@@ -989,11 +1719,11 @@ function makeFakeProvider(opts = {}) {
       const selector = data.slice(0, 10);
       const to = String(tx.to || '').toLowerCase();
 
-      if (selector === IFACE.getFunction('getPool()').selector && to === SEPOLIA.aave.addressesProvider.toLowerCase()) {
-        return IFACE.encodeFunctionResult('getPool()', [opts.poolFromProvider || SEPOLIA.aave.pool]);
+      if (selector === IFACE.getFunction('getPool()').selector && to === net.aave.addressesProvider.toLowerCase()) {
+        return IFACE.encodeFunctionResult('getPool()', [opts.poolFromProvider || net.aave.pool]);
       }
       if (selector === IFACE.getFunction('balanceOf(address)').selector) {
-        const symbol = Object.keys(SEPOLIA.tokens).find((s) => SEPOLIA.tokens[s].address.toLowerCase() === to);
+        const symbol = Object.keys(net.tokens).find((s) => net.tokens[s].address.toLowerCase() === to);
         if (symbol) return IFACE.encodeFunctionResult('balanceOf(address)', [BigInt(tokenBalances[symbol] ?? 0n)]);
       }
       if (to === contractAddress.toLowerCase() && opts.contractCode !== false) {
@@ -1003,17 +1733,28 @@ function makeFakeProvider(opts = {}) {
         }
         if (selector === IFACE.getFunction('POOL()').selector) {
           if (opts.poolError) throw new Error(opts.poolError);
-          return IFACE.encodeFunctionResult('POOL()', [opts.pool || SEPOLIA.aave.pool]);
+          return IFACE.encodeFunctionResult('POOL()', [opts.pool || net.aave.pool]);
         }
         if (selector === IFACE.getFunction('ADDRESSES_PROVIDER()').selector) {
-          return IFACE.encodeFunctionResult('ADDRESSES_PROVIDER()', [opts.addressesProvider || SEPOLIA.aave.addressesProvider]);
+          return IFACE.encodeFunctionResult('ADDRESSES_PROVIDER()', [opts.addressesProvider || net.aave.addressesProvider]);
+        }
+        if (selector === IFACE.getFunction('isRouterAllowed(address)').selector) {
+          if (opts.routerCheckError) throw new Error(opts.routerCheckError);
+          const [router] = IFACE.decodeFunctionData('isRouterAllowed(address)', data);
+          const allowed = typeof opts.isRouterAllowed === 'function'
+            ? Boolean(opts.isRouterAllowed(String(router)))
+            : !disallowed.has(String(router).toLowerCase());
+          return IFACE.encodeFunctionResult('isRouterAllowed(address)', [allowed]);
         }
       }
       throw new Error(`fake provider: unexpected eth_call to ${tx.to} (${selector})`);
     },
     async getCode(address) {
       if (opts.getCodeError) throw new Error(opts.getCodeError);
-      return String(address).toLowerCase() === contractAddress.toLowerCase() && opts.contractCode !== false ? '0x6080604052' : '0x';
+      const target = String(address).toLowerCase();
+      if (target === contractAddress.toLowerCase() && opts.contractCode !== false) return '0x6080604052';
+      if (!opts.noRouterCode && routerAddresses.includes(target)) return '0x6080604052';
+      return '0x';
     },
     async getBalance() {
       return opts.ethBalance ?? 250_000_000_000_000_000n; // 0.25 ETH
@@ -1073,8 +1814,8 @@ function arbExecutedLog({ asset, amount, premium, profit }) {
   return { address: CONTRACT, topics: encoded.topics, data: encoded.data };
 }
 
-function seedState(dir, { contractAddress = null, history = [] } = {}) {
-  testnetState.saveState(dir, { contractAddress, history });
+function seedState(dir, { contractAddress = null, history = [], networkId = 'sepolia' } = {}) {
+  testnetState.saveState(dir, { contractAddress, history }, networkId);
 }
 
 const ONE_ETH = 1_000_000_000_000_000_000n;
@@ -1134,7 +1875,7 @@ test('getTestnetView works offline: no account, no RPC, empty history, no fake P
     assert.equal(view.network.aave.faucet, SEPOLIA.aave.faucet);
     assert.equal(view.network.faucets.length, 3);
     assert.ok(view.network.faucets.every((f) => /^https:\/\//.test(f.url)));
-    assert.deepEqual(view.network.pairs, ['WETH/USDC', 'USDC/USDT', 'USDC/DAI', 'USDT/LINK', 'DAI/AAVE']);
+    assert.deepEqual(view.network.pairs, ['WETH/USDC', 'WETH/USDT', 'USDC/USDT', 'USDC/DAI', 'USDT/LINK', 'DAI/AAVE']);
     assert.equal(view.network.tokens.length, 7);
     assert.equal(view.network.tokens.find((t) => t.symbol === 'WETH').wrappedNative, true);
 
@@ -1198,7 +1939,41 @@ test('getTestnetView works offline: no account, no RPC, empty history, no fake P
     assert.equal(junk.wallet.account, null);
     assert.equal(junk.wallet.chainOk, true);
 
-    await assert.rejects(() => backend.getTestnetView({ stateDir: dir, provider: null, networkName: 'ethereum' }), /not a testnet/);
+    // Live networks use the same view model, report mode 'live' and keep a separate state file.
+    const baseView = await backend.getTestnetView({ stateDir: dir, wallet: {}, provider: null, networkName: 'base' });
+    assert.equal(baseView.ok, true);
+    assert.equal(baseView.mode, 'live');
+    assert.equal(baseView.network.id, 'base');
+    assert.equal(baseView.network.label, 'Base');
+    assert.equal(baseView.network.chainId, 8453);
+    assert.equal(baseView.network.testnet, false);
+    assert.equal(baseView.network.mode, 'live');
+    assert.equal(baseView.network.tradeEnabled, true);
+    assert.equal(baseView.network.explorerName, 'Basescan');
+    assert.equal(baseView.network.explorerAddress, 'https://basescan.org/address/');
+    assert.equal(baseView.network.explorerBlock, 'https://basescan.org/block/');
+    assert.equal(baseView.network.nativeSymbol, 'ETH');
+    assert.equal(baseView.network.wrappedSymbol, 'WETH');
+    assert.equal(baseView.network.aave.pool, getNetwork('base').aave.pool);
+    assert.equal(baseView.network.faucets.length, 0);
+    assert.deepEqual(baseView.network.pairs, ['WETH/USDC', 'WETH/CBBTC', 'USDC/CBBTC', 'WETH/CBETH', 'USDC/EURC']);
+    assert.equal(baseView.stateFile, path.join(dir, 'live-base.json'));
+    assert.equal(baseView.contract.address, null);
+    assert.deepEqual(baseView.history, [], 'Sepolia state must not leak into the Base view');
+    assert.equal(baseView.balances.length, 1 + Object.keys(getNetwork('base').tokens).length);
+    assert.equal(baseView.balances[0].symbol, 'ETH');
+    assert.equal(baseView.balances[0].name, 'Base ETH');
+    assert.ok(baseView.balances.every((b) => b.mintable === false), 'live tokens have no faucet');
+    assert.equal(baseView.balances.find((b) => b.symbol === 'CBBTC').decimals, 8);
+    assertPlainJson(baseView, 'offline live view');
+
+    // The state written for Sepolia stays in testnet-sepolia.json only.
+    seedState(dir, { contractAddress: CONTRACT });
+    const sepoliaAfter = await backend.getTestnetView({ stateDir: dir, wallet: {}, provider: null });
+    assert.equal(sepoliaAfter.contract.address, CONTRACT);
+    const baseStillEmpty = await backend.getTestnetView({ stateDir: dir, wallet: {}, provider: null, networkName: 'base' });
+    assert.equal(baseStillEmpty.contract.address, null);
+
     await assert.rejects(() => backend.getTestnetView({ stateDir: dir, provider: null, networkName: 'nope' }), /Unknown network/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1249,6 +2024,17 @@ test('deployTestnetContract sends a contract-creation tx, verifies the deploymen
     assert.deepEqual(res, {
       ok: true,
       pending: false,
+      mode: 'testnet',
+      network: {
+        id: 'sepolia',
+        label: 'Sepolia Testnet',
+        chainId: 11155111,
+        nativeSymbol: 'ETH',
+        explorerTx: 'https://sepolia.etherscan.io/tx/',
+        testnet: true,
+        mode: 'testnet',
+        tradeEnabled: true,
+      },
       txHash,
       explorerUrl: `${SEPOLIA.explorerTx}${txHash}`,
       status: 'success',
@@ -1363,7 +2149,7 @@ test('deployTestnetContract records pending / rejected / reverted deployments ho
     const txPending = TX(2);
     const pendingProvider = makeFakeProvider({ receipts: {} });
     const pending = await backend.deployTestnetContract({ bridge: makeFakeBridge({ hash: txPending }), account: ACCOUNT, stateDir: dir, provider: pendingProvider });
-    assert.deepEqual(pending, { ok: true, pending: true, txHash: txPending, explorerUrl: `${SEPOLIA.explorerTx}${txPending}`, status: 'pending' });
+    assert.deepEqual(pending, { ok: true, pending: true, mode: 'testnet', txHash: txPending, explorerUrl: `${SEPOLIA.explorerTx}${txPending}`, status: 'pending' });
     let state = testnetState.loadState(dir).state;
     assert.equal(state.contractAddress, null, 'address is only saved after on-chain verification');
     assert.equal(state.history.length, 1);
@@ -1782,6 +2568,17 @@ test('executeTestnetArbitrage simulates, signs via the bridge, decodes ArbExecut
     assert.deepEqual(res, {
       ok: true,
       reason: 'route',
+      mode: 'testnet',
+      network: {
+        id: 'sepolia',
+        label: 'Sepolia Testnet',
+        chainId: 11155111,
+        nativeSymbol: 'ETH',
+        explorerTx: 'https://sepolia.etherscan.io/tx/',
+        testnet: true,
+        mode: 'testnet',
+        tradeEnabled: true,
+      },
       executed: true,
       pending: false,
       status: 'success',
@@ -2157,6 +2954,7 @@ test('executeTestnetArbitrage reports no-opportunity without touching the wallet
     assert.deepEqual(res, {
       ok: true,
       reason: 'no-opportunity',
+      mode: 'testnet',
       network: {
         id: 'sepolia',
         label: 'Sepolia Testnet',
@@ -2164,6 +2962,8 @@ test('executeTestnetArbitrage reports no-opportunity without touching the wallet
         nativeSymbol: 'ETH',
         explorerTx: 'https://sepolia.etherscan.io/tx/',
         testnet: true,
+        mode: 'testnet',
+        tradeEnabled: true,
       },
       pair: 'WETH/USDC',
       directionsChecked: ['WETH', 'USDC'],
@@ -2216,6 +3016,7 @@ test('executeTestnetArbitrage handles a rejected signature, a pending tx and an 
         ok: true,
         pending: true,
         reason: 'route',
+        mode: 'testnet',
         txHash: txPending,
         explorerUrl: `${SEPOLIA.explorerTx}${txPending}`,
         status: 'pending',
@@ -2691,4 +3492,72 @@ test('UI and README copy documents the positive min-profit guard and owner-forwa
   ]) {
     assert.doesNotMatch(text, /\bprofit\b[^.]{0,80}\bstays in the contract\b/i, `${label} must not claim profit stays in the contract`);
   }
+});
+
+test('CLI entry point is UTF-8 without BOM and parses with Node', () => {
+  const { spawnSync } = require('node:child_process');
+  const cli = path.join(__dirname, '..', 'scripts', 'cli.js');
+  const raw = fs.readFileSync(cli);
+  assert.equal(raw.subarray(0, 3).toString('hex'), '23212f', 'shebang must be the first bytes (a UTF-8 BOM breaks Node)');
+  const check = spawnSync(process.execPath, ['--check', cli], { encoding: 'utf8' });
+  assert.equal(check.status, 0, check.stderr || 'node --check scripts/cli.js failed');
+});
+
+test('CLI real sniper is documented as read-only and rejects --execute and conflicting limits', () => {
+  const { spawnSync } = require('node:child_process');
+  const cli = path.join(__dirname, '..', 'scripts', 'cli.js');
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 30000 });
+
+  const help = run('real', 'sniper', '--help');
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /REAL SNIPER OPTIONS \(read-only detection loop - there is no --execute flag\)/);
+  assert.match(help.stdout, /real sniper never signs, approves or sends anything and has no --execute flag/);
+  assert.match(help.stdout, /--once\s+Run exactly one scan cycle and exit/);
+  assert.match(help.stdout, /--seconds <n>\s+Stop automatically after this many seconds/);
+  assert.match(help.stdout, /real sniper --network base --once/);
+
+  const exec = run('real', 'sniper', '--network', 'base', '--execute', '--once');
+  assert.equal(exec.status, 1, 'the sniper must not accept an execution flag');
+  assert.match(exec.stderr, /Unknown option\(s\) for "real sniper": --execute/);
+
+  const limits = run('real', 'sniper', '--once', '--cycles', '2');
+  assert.equal(limits.status, 1);
+  assert.match(limits.stderr, /Use only one of --seconds, --cycles or --once/);
+
+  const badBps = run('real', 'sniper', '--min-net-bps', '-1', '--once');
+  assert.equal(badBps.status, 1);
+  assert.match(badBps.stderr, /--min-net-bps must be a non-negative number/);
+
+  const badNet = run('real', 'sniper', '--min-net', 'abc', '--once');
+  assert.equal(badNet.status, 1);
+  assert.match(badNet.stderr, /--min-net must be a non-negative decimal amount/);
+
+  const badInterval = run('real', 'sniper', '--interval', '10', '--once');
+  assert.equal(badInterval.status, 1);
+  assert.match(badInterval.stderr, /--interval must be an integer between 2000 and 600000/);
+});
+
+test('CLI real sniper --once --json prints one summary line and exits non-zero when the scan fails', () => {
+  const { spawnSync } = require('node:child_process');
+  const cli = path.join(__dirname, '..', 'scripts', 'cli.js');
+  const res = spawnSync(
+    process.execPath,
+    [cli, 'real', 'sniper', '--network', 'bsc', '--pairs', 'USDT/WBNB', '--rpc', 'http://127.0.0.1:1', '--scan-timeout', '1000', '--once', '--json'],
+    { encoding: 'utf8', timeout: 60000 }
+  );
+  assert.equal(res.status, 1, 'a cycle that could not scan any pair must exit non-zero');
+  const lines = res.stdout.trim().split(/\r?\n/).filter(Boolean);
+  assert.equal(lines.length, 1, `expected only the summary on stdout, got: ${res.stdout}`);
+  const summary = JSON.parse(lines[0]);
+  assert.equal(summary.type, 'sniper-summary');
+  assert.equal(summary.network, 'bsc');
+  assert.deepEqual(summary.pairs, ['WBNB/USDT'], 'pair labels are normalised to the configured BASE/QUOTE order');
+  assert.equal(summary.cycles, 1);
+  assert.equal(summary.scansOk, 0);
+  assert.equal(summary.scansFailed, 1);
+  assert.equal(summary.opportunities, 0);
+  assert.equal(summary.stopReason, 'once');
+  assert.equal(summary.readOnly, true);
+  assert.match(summary.lastError, /RPC|connect|ECONNREFUSED/i);
+  assert.match(res.stderr, /Sniper scan failure 1\/3/);
 });

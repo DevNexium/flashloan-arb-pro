@@ -28,16 +28,20 @@ const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 test('network configuration is internally consistent', () => {
-  assert.equal(DEFAULT_NETWORK, 'ethereum');
+  // Base is the default live target for the CLI and the desktop live-trading flow.
+  assert.equal(DEFAULT_NETWORK, 'base');
   assert.ok(Object.keys(NETWORKS).length >= 4);
 
-  // Verified live: Biswap charges 20 bps (0.20%), PancakeSwap V2 25 bps, standard V2 forks 30 bps.
+  // Verified live: Biswap and ApeSwap charge 20 bps (0.20%), PancakeSwap V2 25 bps, standard V2 forks 30 bps.
   const validDexFees = new Set([20, 25, 30]);
   for (const [key, net] of Object.entries(NETWORKS)) {
     assert.equal(net.id, key);
     assert.ok(Number.isInteger(net.chainId) && net.chainId > 0, `${key}: chainId`);
     assert.match(net.defaultRpc, /^https:\/\//, `${key}: defaultRpc must be https`);
     assert.match(net.explorerTx, /^https:\/\//);
+    assert.match(net.explorerAddress, /^https:\/\/.+\/$/, `${key}: explorerAddress`);
+    assert.match(net.explorerBlock, /^https:\/\/.+\/$/, `${key}: explorerBlock`);
+    assert.ok(typeof net.explorerName === 'string' && net.explorerName.length > 0, `${key}: explorerName`);
     assert.ok(net.nativeSymbol.length > 0);
     assert.match(net.wrappedNative, ADDRESS_RE, `${key}: wrappedNative`);
     assert.notEqual(net.wrappedNative.toLowerCase(), ZERO_ADDRESS);
@@ -69,7 +73,7 @@ test('network configuration is internally consistent', () => {
     assert.equal(new Set(dexIds).size, dexIds.length, `${key}: duplicate dex id`);
     assert.equal(new Set(dexNames).size, dexNames.length, `${key}: duplicate dex name`);
     assert.equal(new Set(routers).size, routers.length, `${key}: duplicate router`);
-    assert.ok(net.dexes.length >= 2, `${key}: at least two DEXes needed for two-pool arbitrage`);
+    assert.ok(allDexes(net).length >= 2, `${key}: at least two venues (V2 or V3) needed for two-pool arbitrage`);
     for (const dex of net.dexes) {
       assert.match(dex.router, ADDRESS_RE, `${key}/${dex.id}: router`);
       assert.notEqual(dex.router.toLowerCase(), ZERO_ADDRESS);
@@ -132,9 +136,27 @@ test('V3 configuration is internally consistent and exposed through the DEX help
   }
   // The V2-only helper stays stable for the existing scanner/simulator.
   assert.deepEqual(enabledDexes(getNetwork('ethereum')).map((d) => d.id), ['uniswap-v2', 'sushiswap']);
-  assert.deepEqual(enabledV3Dexes(getNetwork('ethereum')).map((d) => d.id), ['uniswap-v3']);
-  assert.deepEqual(enabledVenues(getNetwork('ethereum')).map((d) => d.id), ['uniswap-v2', 'sushiswap', 'uniswap-v3']);
+  assert.deepEqual(enabledV3Dexes(getNetwork('ethereum')).map((d) => d.id), ['uniswap-v3', 'pancakeswap-v3']);
+  assert.deepEqual(enabledVenues(getNetwork('ethereum')).map((d) => d.id), [
+    'uniswap-v2',
+    'sushiswap',
+    'uniswap-v3',
+    'pancakeswap-v3',
+  ]);
+  // Additional verified venues added for deeper multi-pool coverage.
   assert.equal(findDex(getNetwork('bsc'), 'pancakeswap-v3').feeTiers.includes(2500), true);
+  assert.equal(findDex(getNetwork('bsc'), 'uniswap-v3').feeTiers.includes(3000), true);
+  assert.equal(findDex(getNetwork('bsc'), 'sushiswap').feeBps, 30);
+  assert.equal(findDex(getNetwork('bsc'), 'apeswap').feeBps, 20);
+  assert.equal(findDex(getNetwork('polygon'), 'apeswap').feeBps, 20);
+  assert.equal(findDex(getNetwork('arbitrum'), 'pancakeswap-v3').feeTiers.includes(2500), true);
+  // New pairs resolve against verified Aave-listed tokens.
+  assert.equal(findToken(getNetwork('ethereum'), 'LINK').decimals, 18);
+  assert.equal(findToken(getNetwork('ethereum'), 'UNI').decimals, 18);
+  assert.equal(findToken(getNetwork('ethereum'), 'CRV').decimals, 18);
+  assert.equal(findToken(getNetwork('bsc'), 'CAKE').decimals, 18);
+  assert.equal(findToken(getNetwork('arbitrum'), 'ARB').decimals, 18);
+  assert.equal(findToken(getNetwork('arbitrum'), 'LINK').decimals, 18);
 });
 
 test('Balancer V2 configuration uses the verified canonical Vault and collector on every network', () => {
@@ -142,6 +164,7 @@ test('Balancer V2 configuration uses the verified canonical Vault and collector 
   const EXPECTED_COLLECTOR = '0xce88686553686da562ce7cea497ce749da109f9f';
   const seen = [];
   for (const [key, net] of Object.entries(NETWORKS)) {
+    // Every configured network, including Base, uses the canonical Balancer V2 Vault.
     assert.ok(net.balancer, `${key}: missing balancer config`);
     assert.match(net.balancer.vault, ADDRESS_RE, `${key}: balancer.vault`);
     assert.match(net.balancer.protocolFeesCollector, ADDRESS_RE, `${key}: balancer.protocolFeesCollector`);
@@ -237,6 +260,51 @@ test('findDex / findToken / findPair', () => {
   assert.throws(() => findPair(eth, 'WETH'), /Invalid pair/);
   assert.throws(() => findPair(eth, 'WETH/'), /Invalid pair/);
   assert.throws(() => findPair(eth, 'WETH/NOPE'), /Unknown token/);
+});
+
+test('Base network and the stablecoin bridge pairs are configured for multi-hop cycles', () => {
+  const base = getNetwork('base');
+  assert.equal(base.chainId, 8453);
+  assert.equal(base.wrappedNative.toLowerCase(), '0x4200000000000000000000000000000000000006');
+  assert.equal(base.aave.premiumBps, 5);
+  // Base uses the canonical Balancer V2 Vault like every other configured network.
+  assert.equal(base.balancer.vault.toLowerCase(), '0xba12222222228d8ba445958a75a0704d566bf2c8');
+  assert.equal(base.balancer.protocolFeesCollector.toLowerCase(), '0xce88686553686da562ce7cea497ce749da109f9f');
+  assert.deepEqual(base.pairs, [
+    ['WETH', 'USDC'],
+    ['WETH', 'CBBTC'],
+    ['USDC', 'CBBTC'],
+    ['WETH', 'CBETH'],
+    ['USDC', 'EURC'],
+  ]);
+  assert.equal(base.minPoolLiquidityUsd, 10000);
+  // One audited V2 venue plus two V3 factories: three venues in total, all enabled.
+  assert.equal(enabledDexes(base).length, 1);
+  assert.equal(enabledV3Dexes(base).length, 2);
+  assert.ok(enabledVenues(base).length >= 3);
+  // Every configured token resolves and the cycle's legs are all tradable pairs.
+  for (const key of ['WETH', 'USDC', 'CBBTC', 'CBETH', 'EURC']) assert.ok(findToken(base, key), `token ${key}`);
+  assert.equal(findToken(base, 'CBETH').decimals, 18);
+  assert.equal(findToken(base, 'EURC').decimals, 6);
+  for (const route of [['WETH', 'USDC'], ['USDC', 'CBBTC'], ['CBBTC', 'WETH'], ['WETH', 'CBETH'], ['USDC', 'EURC']]) {
+    assert.ok(findPair(base, route.join('/')), `pair ${route.join('/')}`);
+  }
+
+  // Stablecoin bridge pairs close a wrapped-native triangle on every market (verified live:
+  // pools above the $10k floor, except Polygon's single-venue USDC/USDT which still works as a
+  // cycle bridge hop).
+  const bridges = {
+    ethereum: 'USDC/USDT',
+    bsc: 'USDC/USDT',
+    polygon: 'USDC/USDT',
+    arbitrum: 'USDC/USDT',
+    sepolia: 'WETH/USDT',
+  };
+  for (const [id, label] of Object.entries(bridges)) {
+    const pair = findPair(getNetwork(id), label);
+    assert.ok(pair, `${id}: bridge pair ${label}`);
+    assert.ok(pair.base.address && pair.quote.address, `${id}: ${label} addresses`);
+  }
 });
 
 test('built-in scenarios reference configured tokens and produce a profitable first trade', () => {

@@ -118,7 +118,20 @@ async function startHardhatNode(port, extraArgs = []) {
 
 /** Starts a local Hardhat node forked from `forkUrl` at the latest block. */
 async function startHardhatFork(port, forkUrl) {
-  return startHardhatNode(port, ['--fork', forkUrl]);
+  const node = await startHardhatNode(port, ['--fork', forkUrl]);
+  // Hardhat 2.30 (EDR) only knows hardfork activation history for Ethereum mainnet/testnets.
+  // Without a local block, `latest` resolves to the remote fork block and every eth_call fails
+  // with "No known hardfork for execution on historical block ..." on BSC/Polygon/Arbitrum.
+  // Mining one empty block makes `latest` a local block (same state as the fork block) so reads
+  // execute with the configured hardfork. Assertions are unchanged; only the fork block itself
+  // remains inaccessible by explicit block number, which this suite never uses.
+  try {
+    await rpc(node.url, 'evm_mine', []);
+  } catch (err) {
+    await node.stop();
+    throw new Error(`hardhat fork did not accept the initial evm_mine: ${err.message}`);
+  }
+  return node;
 }
 
 module.exports = { compileMocks, startHardhatNode, startHardhatFork, rpc, HARDHAT_KEYS };

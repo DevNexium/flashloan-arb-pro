@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { ethers } = require('ethers');
 const { maskRpcUrl } = require('../../src/config');
+const { V2_SWAP_TOPIC } = require('../../src/watcher');
 
 const V2_SYNC_TOPIC = ethers.id('Sync(uint112,uint112)');
 const V3_SWAP_TOPIC = ethers.id('Swap(address,address,int256,int256,uint160,uint128,int24)');
@@ -74,7 +75,7 @@ class BotRuntime extends EventEmitter {
     }
   }
 
-  async start({ addresses = [], topics = [V2_SYNC_TOPIC, V3_SWAP_TOPIC] } = {}) {
+  async start({ addresses = [], topics = [V2_SYNC_TOPIC, V2_SWAP_TOPIC, V3_SWAP_TOPIC] } = {}) {
     if (this.running) return this.status();
     if (fs.existsSync(this.killSwitchPath)) throw new Error('Bot kill switch is active. Remove the state/bot/KILL file to start.');
     await fs.promises.mkdir(this.stateDir, { recursive: true });
@@ -118,4 +119,4 @@ function safeErrorMessage(error) {
   return String(error?.message || error).replace(/https?:\/\/[^\s"'<>]+/gi, (url) => maskRpcUrl(url));
 }
 
-module.exports = { BotRuntime, readEvents, rpcLabel, safeErrorMessage, V2_SYNC_TOPIC, V3_SWAP_TOPIC, parsePositiveInteger };
+module.exports = { BotRuntime, readEvents, rpcLabel, safeErrorMessage, V2_SYNC_TOPIC, V2_SWAP_TOPIC, V3_SWAP_TOPIC, parsePositiveInteger };

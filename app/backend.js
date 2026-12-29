@@ -4,10 +4,12 @@
  * Backend for the desktop UI (app/main.js). This module has no Electron dependency so it can be
  * unit-tested in plain Node. Every function returns plain JSON-safe data (no BigInt, no undefined).
  *
- *   Testnet mode - Sepolia testnet: live chain reads (balances, contract, receipts) and REAL transactions
- *                  signed by the user's own MetaMask through the local wallet bridge. P&L is derived only
- *                  from on-chain receipts / ArbExecuted events.
- *   Scan mode    - read-only: live DEX scan + eth_call dry run on any configured network. Never sends.
+ *   Trade mode  - live on-chain reads (balances, contract, receipts) and REAL transactions signed by the
+ *                 user's own MetaMask through the local wallet bridge. Enabled for Base (default),
+ *                 Ethereum and Arbitrum mainnets, plus Sepolia testnet for practice. Mainnet deployment
+ *                 and execution stay disabled for BSC and Polygon. Every trade is individually approved
+ *                 in MetaMask; P&L is derived only from on-chain receipts / ArbExecuted events.
+ *   Scan mode   - read-only: live DEX scan + eth_call dry run on any configured network. Never sends.
  */
 
 const fs = require('node:fs');
@@ -65,11 +67,14 @@ function listNetworks() {
     id: n.id,
     label: n.label,
     testnet: Boolean(n.testnet),
+    mode: n.testnet ? 'testnet' : 'live',
+    tradeEnabled: Boolean(n.testnet) || LIVE_NETWORKS.includes(n.id),
     chainId: n.chainId,
     nativeSymbol: n.nativeSymbol,
     wrappedNative: n.wrappedNative,
     rpc: maskRpcUrl(resolveRpc(n)),
     explorerTx: n.explorerTx,
+    explorerAddress: n.explorerAddress || null,
     pairs: n.pairs.map(([a, b]) => `${a}/${b}`),
     tokens: Object.keys(n.tokens),
     dexes: _dexDisplayEntries(n),
@@ -84,6 +89,8 @@ function _netInfo(network) {
     nativeSymbol: network.nativeSymbol,
     explorerTx: network.explorerTx,
     testnet: Boolean(network.testnet),
+    mode: network.testnet ? 'testnet' : 'live',
+    tradeEnabled: Boolean(network.testnet) || LIVE_NETWORKS.includes(network.id),
   };
 }
 
@@ -92,11 +99,46 @@ function _netInfo(network) {
 // ---------------------------------------------------------------------------------------------
 
 function _enrichScanResult(network, r) {
+  if (r.cycle) return _enrichCycleResult(network, r);
   const pair = findPair(network, r.pair);
   const base = pair.base;
   const quote = pair.quote;
-  const asset = r.flashAsset === base.symbol ? base : quote;
-  const other = r.flashAsset === base.symbol ? quote : base;
+  return _enrichResolved(network, r, {
+    base,
+    quote,
+    asset: r.flashAsset === base.symbol ? base : quote,
+    other: r.flashAsset === base.symbol ? quote : base,
+    cycle: false,
+  });
+}
+
+/**
+ * Multi-hop cycle rows never name a single pair: `r.pair` is the path label, so the pair-based
+ * lookup above would throw. Tokens come from the path and each hop's own pair instead.
+ */
+function _enrichCycleResult(network, r) {
+  const path = Array.isArray(r.path) && r.path.length >= 3 ? r.path.slice() : String(r.pair || '').split(/\s*->\s*/);
+  const asset = findToken(network, r.flashAsset);
+  const resolve = (symbol, fallback) => {
+    try {
+      return findToken(network, symbol);
+    } catch {
+      return fallback;
+    }
+  };
+  const other = resolve(path[1] || '', asset);
+  return _enrichResolved(network, r, {
+    base: resolve(path[0] || asset.symbol, asset),
+    quote: other,
+    asset,
+    other,
+    cycle: true,
+    path,
+  });
+}
+
+function _enrichResolved(network, r, ctx) {
+  const { base, quote, asset, other, cycle, path } = ctx;
 
   if (r.failed) {
     return {
@@ -111,19 +153,48 @@ function _enrichScanResult(network, r) {
   let plan = null;
   if (r.plan) {
     const p = r.plan;
+    const hopDecimals = (symbol) => {
+      try {
+        return findToken(network, symbol).decimals;
+      } catch {
+        return asset.decimals;
+      }
+    };
+    const outs = Array.isArray(p.outs) && p.outs.length ? p.outs : [p.out1, p.out2];
+    const hops = p.hops || (Array.isArray(p.legs) ? p.legs.length : 2);
     plan = {
       direction: p.direction,
       firstDex: p.firstDex,
       secondDex: p.secondDex,
       firstDexId: p.firstDexId,
       secondDexId: p.secondDexId,
+      cycle: Boolean(cycle),
+      hops,
+      path: cycle ? (p.path || path || null) : null,
+      routeLabel: p.routeLabel || `${p.firstDex} \u2192 ${p.secondDex}`,
       amountInHuman: fmtAmount(_big(p.amountIn), asset.decimals, { maxFrac: 6 }),
-      out1Human: fmtAmount(_big(p.out1), other.decimals, { maxFrac: 4 }),
+      out1Human: fmtAmount(_big(p.out1), cycle && (p.path || path) ? hopDecimals((p.path || path)[1]) : other.decimals, { maxFrac: 4 }),
       out2Human: fmtAmount(_big(p.out2), asset.decimals, { maxFrac: 8 }),
       premiumHuman: fmtSignedDust(p.premium, asset.decimals, 8),
       grossProfitHuman: fmtSignedDust(p.grossProfit, asset.decimals, 8),
       netProfitHuman: fmtSignedDust(p.netProfit, asset.decimals, 8),
       netProfitRaw: _big(p.netProfit).toString(),
+      // Per-hop outputs for multi-hop routes; pair plans stay on the flat first/second fields.
+      legs:
+        cycle && Array.isArray(p.legs)
+          ? p.legs.map((leg, i) => ({
+              dex: leg.dex,
+              dexId: leg.dexId,
+              version: leg.version,
+              feeBps: leg.feeBps,
+              tokenIn: leg.tokenIn,
+              tokenOut: leg.tokenOut,
+              outHuman:
+                outs[i] === undefined || outs[i] === null
+                  ? null
+                  : fmtAmount(_big(outs[i]), hopDecimals(leg.tokenOut), { maxFrac: 6 }),
+            }))
+          : null,
     };
   }
 
@@ -173,7 +244,7 @@ function _enrichScanResult(network, r) {
       flashProvider: alt.flashProvider || 'aave',
       flashProviderLabel: alt.flashProviderLabel || 'Aave V3',
       hasPlan: Boolean(ap),
-      route: ap ? `${ap.firstDex} \u2192 ${ap.secondDex}` : null,
+      route: ap ? ap.routeLabel || `${ap.firstDex} \u2192 ${ap.secondDex}` : null,
       netProfitHuman: ap ? fmtSignedDust(ap.netProfit, altAsset.decimals, 8) : null,
     };
   });
@@ -182,6 +253,9 @@ function _enrichScanResult(network, r) {
     pair: r.pair,
     base: base.symbol,
     quote: quote.symbol,
+    cycle: Boolean(cycle),
+    path: cycle ? (path || null) : null,
+    hops: cycle ? Number(r.hops) || (path ? path.length - 1 : null) : 2,
     flashAsset: r.flashAsset,
     flashProvider: r.flashProvider || 'aave',
     flashProviderLabel: r.flashProviderLabel || 'Aave V3',
@@ -191,11 +265,24 @@ function _enrichScanResult(network, r) {
     direction: r.direction,
     pools: (r.pools || []).map((p) => {
       const isV3 = p.version === 3;
+      const tokenDecimals = (symbol, fallback) => {
+        try {
+          return findToken(network, symbol).decimals;
+        } catch {
+          return fallback;
+        }
+      };
+      // Cycle hops sit on their own pairs, so each row carries its own tokenX/tokenY.
+      const xDecimals = tokenDecimals(p.tokenX, base.decimals);
+      const yDecimals = tokenDecimals(p.tokenY, quote.decimals);
       return {
         dex: p.dex,
         dexId: p.dexId,
         version: p.version || 2,
         pairAddress: p.pair,
+        hop: p.hop || null,
+        tokenX: p.tokenX || base.symbol,
+        tokenY: p.tokenY || quote.symbol,
         feeBps: p.feeBps,
         liquidityUsdRaw: p.liquidityUsd === undefined || p.liquidityUsd === null ? null : String(p.liquidityUsd),
         reserveXRaw: p.version === 3 || p.reserveX === undefined || p.reserveX === null ? null : String(p.reserveX),
@@ -209,8 +296,8 @@ function _enrichScanResult(network, r) {
               reserveYHuman: null,
             }
           : {
-              reserveXHuman: fmtAmount(_big(p.reserveX), base.decimals, { maxFrac: 2 }),
-              reserveYHuman: fmtAmount(_big(p.reserveY), quote.decimals, { maxFrac: 2 }),
+              reserveXHuman: fmtAmount(_big(p.reserveX), xDecimals, { maxFrac: 2 }),
+              reserveYHuman: fmtAmount(_big(p.reserveY), yDecimals, { maxFrac: 2 }),
             }),
         price: p.price,
         priceFormatted: fmtPrice(p.price),
@@ -326,7 +413,9 @@ async function scanReal({ networkName, pairs, assetSymbol, maxAmountHuman, minLi
     },
     results,
     summary: {
-      pairs: results.length,
+      pairs: results.filter((r) => !r.cycle).length,
+      // Multi-hop cycle rows are extra results, not pairs; only reported when the pass found one.
+      ...(results.some((r) => r.cycle) ? { cycles: results.filter((r) => r.cycle).length } : {}),
       ...(incomplete ? { incomplete: true } : {}),
       ...(results.some((r) => r.failed) ? { failed: results.filter((r) => r.failed).length } : {}),
       withPlan: results.filter((r) => r.plan).length,
@@ -339,22 +428,25 @@ async function scanReal({ networkName, pairs, assetSymbol, maxAmountHuman, minLi
   };
 }
 
-/** Read-only dry run for one pair: optimises the route and simulates the contract with eth_call if configured. */
-async function dryRunReal({ networkName, pair, assetSymbol, amountHuman, maxAmountHuman, minProfitHuman, contractAddress } = {}) {
+/** Read-only dry run for one pair (or one fixed multi-hop cycle): optimises the route and simulates the contract with eth_call if configured. */
+async function dryRunReal({ networkName, pair, route, assetSymbol, amountHuman, maxAmountHuman, minProfitHuman, contractAddress, rpcUrl } = {}) {
   const network = getNetwork(networkName);
-  const pairSpec = _trimmed(pair) || network.pairs[0].join('/');
-  const pairObj = findPair(network, pairSpec);
+  const routeSpec = _trimmed(route);
+  const pairSpec = routeSpec ? null : _trimmed(pair) || network.pairs[0].join('/');
+  const pairObj = pairSpec ? findPair(network, pairSpec) : null;
   const pinnedAsset = _trimmed(assetSymbol);
   if (pinnedAsset !== undefined) findToken(network, pinnedAsset);
 
   const result = await run({
     networkName: network.id,
-    pair: `${pairObj.base.symbol}/${pairObj.quote.symbol}`,
+    ...(pairObj ? { pair: `${pairObj.base.symbol}/${pairObj.quote.symbol}` } : {}),
+    ...(routeSpec ? { route: routeSpec } : {}),
     assetSymbol: pinnedAsset,
     amountHuman: _trimmed(amountHuman),
     maxAmountHuman: _trimmed(maxAmountHuman),
     minProfitHuman: _trimmed(minProfitHuman),
     contractAddress: _trimmed(contractAddress),
+    rpcUrl: _trimmed(rpcUrl),
     execute: false,
     json: true,
     silent: true,
@@ -372,8 +464,11 @@ async function dryRunReal({ networkName, pair, assetSymbol, amountHuman, maxAmou
   }
 
   const flashToken = findToken(network, result.flashAsset);
-  const base = findToken(network, pairObj.base.symbol);
-  const quote = findToken(network, pairObj.quote.symbol);
+  // A cycle borrows the wrapped native and returns to it, so path[0]/path[1] give the same
+  // base/quote pair view the two-leg flow uses.
+  const path = Array.isArray(result.path) && result.path.length >= 2 ? result.path : null;
+  const base = path ? findToken(network, path[0]) : findToken(network, pairObj.base.symbol);
+  const quote = path ? findToken(network, path[1]) : findToken(network, pairObj.quote.symbol);
   const otherToken = flashToken.symbol === base.symbol ? quote : base;
   const native = network.nativeSymbol;
 
@@ -415,11 +510,15 @@ async function dryRunReal({ networkName, pair, assetSymbol, amountHuman, maxAmou
     otherDecimals: otherToken.decimals,
     otherAssetAddress: otherToken.address,
     direction: result.direction,
+    cycle: Boolean(result.cycle),
+    path: path || null,
+    hops: result.cycle ? Number(result.hops) || (path ? path.length - 1 : 2) : 2,
     route: {
       firstDex: result.route.first,
       firstDexId: result.route.firstDexId,
       secondDex: result.route.second,
       secondDexId: result.route.secondDexId,
+      label: result.route.label || `${result.route.first} \u2192 ${result.route.second}`,
     },
     amountHuman: fmtAmount(amount, flashToken.decimals, { maxFrac: 6 }),
     amountRaw: amount.toString(),
@@ -476,6 +575,252 @@ async function dryRunReal({ networkName, pair, assetSymbol, amountHuman, maxAmou
 }
 
 // ---------------------------------------------------------------------------------------------
+// Opportunity sniper (read-only detection loop)
+// ---------------------------------------------------------------------------------------------
+
+let _sniper = null; // { engine, network }
+
+/**
+ * Starts the read-only opportunity sniper on one network. Every cycle runs the live scanner and
+ * keeps only rows that are positive AFTER estimated gas; matches are pushed to `onOpportunity`.
+ * Nothing is signed, approved or sent and no key is touched. Any previous sniper is stopped first
+ * so the UI can only ever follow one loop. When the engine stops itself (circuit breaker) its final
+ * snapshot stays queryable through `sniperStatus()` until the user starts a new one or stops it.
+ *
+ * @param {object} opts
+ * @param {string}  [opts.networkName] Network id (default: the configured default network).
+ * @param {string[]|string} [opts.pairs] Pair labels; defaults to all configured pairs.
+ * @param {string}  [opts.assetSymbol] Pin the flash-borrowed token (default: both directions).
+ * @param {string}  [opts.maxAmountHuman] Cap the flash-loan size in borrowed-token units.
+ * @param {number|string} [opts.minLiquidityUsd] Pool TVL floor in USD.
+ * @param {number}  [opts.minNetBps] Minimum net-after-gas edge in basis points of the loan size.
+ * @param {string}  [opts.minNetHuman] Minimum net-after-gas profit in borrowed-token units.
+ * @param {number}  [opts.intervalMs] Delay between scan cycles (clamped 2000..600000).
+ * @param {number}  [opts.scanTimeoutMs] Per-pair scan timeout.
+ * @param {number}  [opts.dedupeWindowMs] Suppress the same edge for this long after emitting it.
+ * @param {number}  [opts.maxConsecutiveFailures] Circuit breaker threshold.
+ * @param {string}  [opts.rpcUrl] RPC override (falls back to the network default).
+ * @param {string}  [opts.contractAddress] Contract used for read-only eth_estimateGas in the scan.
+ * @param {(opp: object) => void} [opts.onOpportunity] Called per new positive-after-gas opportunity (JSON-safe).
+ * @param {(status: object) => void} [opts.onStatus] Called after every scan cycle (success or failure).
+ * @param {(info: {failures:number, message:string, cycle:number}) => void} [opts.onError] Called per failed scan cycle.
+ * @param {(info: {reason:string}) => void} [opts.onStop] Called when the engine stops ('user', 'circuit-breaker').
+ * @param {object} [opts.sniperModule] Injection seam for tests (defaults to src/sniper).
+ * @param {Function} [opts.scan] Injection seam for tests (passed through to SniperEngine).
+ * @param {Function} [opts.now] Injection seam for tests (clock passed through to SniperEngine).
+ */
+async function startSniper({
+  networkName,
+  pairs,
+  assetSymbol,
+  maxAmountHuman,
+  minLiquidityUsd,
+  minNetBps,
+  minNetHuman,
+  intervalMs,
+  scanTimeoutMs,
+  dedupeWindowMs,
+  maxConsecutiveFailures,
+  rpcUrl,
+  contractAddress,
+  onOpportunity,
+  onStatus,
+  onError,
+  onStop,
+  sniperModule,
+  scan: scanFn,
+  now,
+} = {}) {
+  const network = getNetwork(networkName);
+  const { SniperEngine } = sniperModule || require('../src/sniper');
+  // Construct (and validate pairs / thresholds) before stopping the previous loop, so a typo in the
+  // form does not kill a healthy running sniper.
+  const engine = new SniperEngine({
+    networkName: network.id,
+    pairs,
+    assetSymbol,
+    maxAmountHuman,
+    minLiquidityUsd,
+    minNetBps,
+    minNetHuman,
+    intervalMs,
+    scanTimeoutMs,
+    dedupeWindowMs,
+    maxConsecutiveFailures,
+    rpcUrl: _trimmed(rpcUrl),
+    contractAddress: _trimmed(contractAddress),
+    scan: scanFn,
+    now,
+  });
+
+  await stopSniper();
+
+  if (onOpportunity) engine.on('opportunity', onOpportunity);
+  if (onStatus) engine.on('status', onStatus);
+  if (onError) engine.on('failure', onError);
+  if (onStop) engine.on('stopped', onStop);
+  _sniper = { engine, network: network.id };
+  await engine.start();
+  return { ok: true, ...engine.status() };
+}
+
+/** Stops the active sniper loop and waits for any in-flight scan cycle to unwind. Safe to call repeatedly. */
+async function stopSniper() {
+  if (!_sniper) return { ok: true, running: false, status: null };
+  const { engine } = _sniper;
+  _sniper = null;
+  try {
+    await engine.stop('user');
+  } catch {
+    // stopping must never throw into the UI or shutdown path
+  }
+  return { ok: true, running: false, status: engine.status() };
+}
+
+/** Latest sniper snapshot (including a final stopped snapshot after the circuit breaker), or null. */
+function sniperStatus() {
+  if (!_sniper) return null;
+  return _sniper.engine.status();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Swap watch (read-only live event feed over HTTP eth_getLogs polling)
+// ---------------------------------------------------------------------------------------------
+
+let _watch = null; // { watcher, network, pairs, pools, errors, startedAt }
+
+/**
+ * Starts one live Swap watcher for a network. Read-only: it discovers the pools of the selected
+ * pairs and streams their Swap logs; nothing is signed or sent. Any previous watcher is stopped
+ * first so the UI can only ever feed from one stream.
+ *
+ * @param {object} opts
+ * @param {string}  [opts.networkName] Network id (default: the configured default network).
+ * @param {string[]|string} [opts.pairs] Pair labels; defaults to all configured pairs.
+ * @param {number}  [opts.intervalMs] Poll interval (clamped 250..600000).
+ * @param {string}  [opts.rpcUrl] RPC override (falls back to the network default).
+ * @param {(swap: object) => void} [opts.onSwap] Called per normalized swap (JSON-safe).
+ * @param {(status: object) => void} [opts.onStatus] Called after every successful poll.
+ * @param {(info: {failures:number, message:string}) => void} [opts.onError] Called per failed poll.
+ * @param {(info: {reason:string}) => void} [opts.onStop] Called when the watcher stops itself.
+ * @param {object} [opts.provider] Injection seam for tests (skips RPC discovery of a provider).
+ * @param {object} [opts.watcherModule] Injection seam for tests (defaults to src/watcher).
+ */
+async function startWatch({ networkName, pairs, intervalMs, rpcUrl, onSwap, onStatus, onError, onStop, provider: providerOverride, watcherModule } = {}) {
+  const network = getNetwork(networkName);
+  const pairList = (Array.isArray(pairs) ? pairs : String(pairs || '').split(','))
+    .map((s) => String(s).trim())
+    .filter(Boolean);
+  // Validate pair labels before touching the network so the UI gets a clear message.
+  const specs = pairList.length > 0 ? pairList : network.pairs.map((p) => p.join('/'));
+  for (const spec of specs) findPair(network, spec);
+
+  await stopWatch();
+
+  const provider = providerOverride || (await chain.createProvider(network, _trimmed(rpcUrl)));
+  const { discoverPools, SwapWatcher } = watcherModule || require('../src/watcher');
+  const { pools, errors } = await discoverPools({ provider, network, pairs: specs });
+  if (pools.length === 0) {
+    throw new Error(
+      `No watchable pools found on ${network.label} for ${specs.join(', ')} ` +
+        `(discovery reported ${errors.length} error(s)${errors[0] ? `: ${errors[0].error}` : ''}).`
+    );
+  }
+
+  const watcher = new SwapWatcher({
+    provider,
+    pools,
+    intervalMs: intervalMs === undefined || intervalMs === null ? undefined : Number(intervalMs),
+  });
+  if (onSwap) watcher.on('swap', onSwap);
+  if (onStatus) watcher.on('status', onStatus);
+  if (onError) watcher.on('failure', onError);
+  if (onStop) watcher.on('stopped', onStop);
+  await watcher.start();
+
+  _watch = {
+    watcher,
+    network: network.id,
+    pairs: specs,
+    pools: pools.length,
+    venues: [...new Set(pools.map((p) => p.venueId))],
+    errors,
+    startedAt: watcher.startedAt,
+  };
+  return {
+    ok: true,
+    network: network.id,
+    pairs: specs,
+    pools: pools.length,
+    venues: _watch.venues,
+    discoveryErrors: errors,
+    status: watcher.status(),
+  };
+}
+
+/** Stops the active watcher (no-op when none is running). Safe to call repeatedly. */
+async function stopWatch() {
+  if (!_watch) return { ok: true, running: false };
+  const { watcher } = _watch;
+  _watch = null;
+  try {
+    await watcher.stop('user');
+  } catch {
+    // a dead RPC during shutdown is fine
+  }
+  return { ok: true, running: false, status: watcher.status() };
+}
+
+/** Snapshot of the active watcher, or null when none is running. */
+function watchStatus() {
+  if (!_watch) return null;
+  return {
+    network: _watch.network,
+    pairs: _watch.pairs,
+    pools: _watch.pools,
+    venues: _watch.venues,
+    discoveryErrors: _watch.errors,
+    startedAt: _watch.startedAt,
+    status: _watch.watcher.status(),
+  };
+}
+
+/**
+ * Runs one read-only Aave V3 liquidation scan. It only reads the chain (event discovery,
+ * account/reserve/oracle reads through eth_call) and computes estimates; it never signs,
+ * never sends and never approves anything.
+ *
+ * @param {object} opts
+ * @param {string}  [opts.networkName] Network id (default: the configured default network).
+ * @param {string}  [opts.user] Explicit account to check instead of event discovery.
+ * @param {number}  [opts.windowBlocks] Block window for activity discovery.
+ * @param {number}  [opts.fromBlock] Window start (overrides windowBlocks).
+ * @param {number}  [opts.toBlock] Window end (default: current head).
+ * @param {string|number} [opts.minHealthFactor] Report positions below this health factor.
+ * @param {number}  [opts.maxCandidates] Cap on accounts checked per scan.
+ * @param {string}  [opts.rpcUrl] RPC override (falls back to the network default).
+ * @param {(progress: object) => void} [opts.onProgress] Called per scan stage.
+ * @param {object} [opts.provider] Injection seam for tests (skips RPC discovery of a provider).
+ * @param {object} [opts.liquidationsModule] Injection seam for tests (defaults to src/liquidations).
+ */
+async function scanLiquidations({ networkName, user, windowBlocks, fromBlock, toBlock, minHealthFactor, maxCandidates, rpcUrl, onProgress, provider: providerOverride, liquidationsModule } = {}) {
+  const network = getNetwork(networkName);
+  const provider = providerOverride || (await chain.createProvider(network, _trimmed(rpcUrl)));
+  const { scanLiquidations: scan } = liquidationsModule || require('../src/liquidations');
+  return scan({
+    networkName: network.id,
+    provider,
+    user,
+    windowBlocks,
+    fromBlock,
+    toBlock,
+    minHealthFactor,
+    maxCandidates,
+    onProgress,
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
 // Testnet (Sepolia) wallet actions through the local MetaMask bridge
 // ---------------------------------------------------------------------------------------------
 
@@ -499,10 +844,31 @@ function _walletErrorMessage(err) {
   return _walletError(err).message;
 }
 
-async function _getProvider(network, override) {
+async function _getProvider(network, override, rpcUrl) {
   if (override === null) return null; // explicit "no RPC" (offline tests / view without network)
   if (override) return override;
-  return chain.createProvider(network);
+  return chain.createProvider(network, _trimmed(rpcUrl));
+}
+
+/** Mainnet networks where the desktop app may deploy and execute. BSC / Polygon stay scan-only. */
+const LIVE_NETWORKS = ['base', 'ethereum', 'arbitrum'];
+
+/** Short human label without the "Testnet" suffix: "Sepolia Testnet" -> "Sepolia", "Base" -> "Base". */
+function _shortLabel(network) {
+  return String(network.label || network.id).replace(/\s+Testnet$/i, '');
+}
+
+/**
+ * Guard for the trading actions. Testnets (Sepolia) are always allowed; mainnet deployment/execution is
+ * restricted to the researched, venue-compatible networks. BSC/Polygon can still be scanned read-only.
+ */
+function _assertTradeEnabled(network) {
+  if (network.testnet) return;
+  if (!LIVE_NETWORKS.includes(network.id)) {
+    throw new Error(
+      `${network.label} is not enabled for in-app live deployment or trading. Use ${LIVE_NETWORKS.map((id) => getNetwork(id).label).join(', ')} (${network.label} is available for read-only scans).`
+    );
+  }
 }
 
 async function _sendTx(bridge, tx) {
@@ -599,27 +965,31 @@ function _applyReceipt(entry, receipt, artifact) {
  * awaiting wallet/RPC work, so saving that stale object would overwrite concurrent history entries or a
  * contract address. Reloading inside each atomic update keeps all operations' writes intact.
  */
-function _updateState(stateDir, mutate) {
-  const loaded = loadState(stateDir);
+function _updateState(stateDir, mutate, networkId = TESTNET_ID) {
+  const loaded = loadState(stateDir, networkId);
   mutate(loaded.state);
-  return saveState(stateDir, loaded.state);
+  return saveState(stateDir, loaded.state, networkId);
 }
 
 /** Inserts or replaces one history entry (matched by id) in the latest on-disk state. */
-function _upsertHistory(stateDir, entry, mutateState) {
-  return _updateState(stateDir, (state) => {
-    const idx = state.history.findIndex((e) => e.id === entry.id);
-    if (idx === -1) state.history.push(entry);
-    else state.history[idx] = entry;
-    if (mutateState) mutateState(state);
-  });
+function _upsertHistory(stateDir, entry, mutateState, networkId = TESTNET_ID) {
+  return _updateState(
+    stateDir,
+    (state) => {
+      const idx = state.history.findIndex((e) => e.id === entry.id);
+      if (idx === -1) state.history.push(entry);
+      else state.history[idx] = entry;
+      if (mutateState) mutateState(state);
+    },
+    networkId
+  );
 }
 
 /**
  * After a receipt is mined: verify the deployment on-chain and persist the contract address.
  * A failed post-receipt verification is a failed deployment entry (never a successful one with an error).
  */
-async function _finalizeWithChain(provider, stateDir, entry, receipt, artifact) {
+async function _finalizeWithChain(provider, stateDir, entry, receipt, artifact, networkId = TESTNET_ID) {
   _applyReceipt(entry, receipt, artifact);
   if (entry.type === 'deploy' && entry.status === 'success' && entry.contractAddress) {
     try {
@@ -643,16 +1013,21 @@ async function _finalizeWithChain(provider, stateDir, entry, receipt, artifact) 
       delete entry.pool;
     }
   }
-  _upsertHistory(stateDir, entry, (state) => {
-    if (entry.type === 'deploy' && entry.status === 'success' && entry.contractAddress) {
-      state.contractAddress = entry.contractAddress;
-    }
-  });
+  _upsertHistory(
+    stateDir,
+    entry,
+    (state) => {
+      if (entry.type === 'deploy' && entry.status === 'success' && entry.contractAddress) {
+        state.contractAddress = entry.contractAddress;
+      }
+    },
+    networkId
+  );
   return entry;
 }
 
-/** Re-checks pending history entries against the chain (called on every testnet refresh). */
-async function _reconcilePending(provider, stateDir, state, artifact) {
+/** Re-checks pending history entries against the chain (called on every trade-workspace refresh). */
+async function _reconcilePending(provider, stateDir, state, artifact, networkId = TESTNET_ID) {
   if (!provider) return;
   for (const entry of state.history) {
     if (!entry || entry.status !== 'pending' || !entry.txHash) continue;
@@ -663,22 +1038,26 @@ async function _reconcilePending(provider, stateDir, state, artifact) {
       receipt = null;
     }
     if (!receipt) continue;
-    await _finalizeWithChain(provider, stateDir, entry, receipt, artifact);
+    await _finalizeWithChain(provider, stateDir, entry, receipt, artifact, networkId);
   }
 }
 
-function _testnetNetworkInfo(network) {
+function _networkInfo(network) {
+  const testnet = Boolean(network.testnet);
   return {
     id: network.id,
     label: network.label,
     chainId: network.chainId,
-    testnet: true,
+    testnet,
+    mode: testnet ? 'testnet' : 'live',
+    // Whether the desktop app may deploy/execute on this network (BSC / Polygon stay scan-only).
+    tradeEnabled: testnet || LIVE_NETWORKS.includes(network.id),
     nativeSymbol: network.nativeSymbol,
     wrappedNative: network.wrappedNative,
     wrappedSymbol: Object.keys(network.tokens).find((s) => network.tokens[s].address.toLowerCase() === network.wrappedNative.toLowerCase()) || 'WETH',
     rpc: resolveRpc(network),
     explorerTx: network.explorerTx,
-    explorerAddress: network.explorerAddress,
+    explorerAddress: network.explorerAddress || null,
     explorerBlock: network.explorerBlock || null,
     explorerName: network.explorerName || 'Block explorer',
     aave: {
@@ -701,17 +1080,17 @@ function _testnetNetworkInfo(network) {
   };
 }
 
-/** Connects MetaMask through the wallet bridge and makes sure it is on Sepolia. */
-async function connectTestnet({ bridge, networkName } = {}) {
+/** Connects MetaMask through the wallet bridge and makes sure it is on the selected network. */
+async function connectTestnet({ bridge, networkName, rpcUrl } = {}) {
   const network = getNetwork(networkName || TESTNET_ID);
   if (!bridge || typeof bridge.connect !== 'function') throw new Error('Wallet bridge is not available.');
   const explorerBase = network.explorerAddress ? network.explorerAddress.replace(/address\/?$/, '') : undefined;
   try {
     const res = await bridge.connect({
       chainId: network.chainId,
-      chainName: network.label.replace(/\s+Testnet$/i, ''),
+      chainName: _shortLabel(network),
       nativeSymbol: network.nativeSymbol,
-      rpcUrl: resolveRpc(network),
+      rpcUrl: resolveRpc(network, _trimmed(rpcUrl)),
       explorerUrl: explorerBase,
     });
     return { ok: true, account: res.account, chainId: res.chainId };
@@ -721,14 +1100,15 @@ async function connectTestnet({ bridge, networkName } = {}) {
 }
 
 /**
- * Full Sepolia testnet view: live balances, deployed contract state, real P&L from receipts and the
- * persisted transaction history. Works offline (rpcError set, cached history still shown).
+ * Full trade-workspace view for any configured network (Sepolia testnet or a live mainnet): live
+ * balances, deployed contract state, real P&L from receipts and the persisted transaction history.
+ * Works offline (rpcError set, cached history still shown). `mode` is 'testnet' or 'live'.
  */
-async function getTestnetView({ stateDir, wallet, provider: providerOverride, networkName } = {}) {
+async function getTestnetView({ stateDir, wallet, provider: providerOverride, networkName, rpcUrl } = {}) {
   const network = getNetwork(networkName || TESTNET_ID);
-  if (!network.testnet) throw new Error(`Network "${network.id}" is not a testnet.`);
+  const mode = network.testnet ? 'testnet' : 'live';
   const artifact = loadArtifact({ quiet: true });
-  let loaded = loadState(stateDir);
+  let loaded = loadState(stateDir, network.id);
   let state = loaded.state;
   const walletInfo = wallet && typeof wallet === 'object' ? wallet : {};
   const account = typeof walletInfo.account === 'string' && ADDRESS_RE.test(walletInfo.account) ? walletInfo.account : null;
@@ -736,7 +1116,7 @@ async function getTestnetView({ stateDir, wallet, provider: providerOverride, ne
   let rpcError = null;
   let provider = null;
   try {
-    provider = await _getProvider(network, providerOverride);
+    provider = await _getProvider(network, providerOverride, rpcUrl);
   } catch (err) {
     rpcError = (err && err.message) || String(err);
   }
@@ -745,10 +1125,10 @@ async function getTestnetView({ stateDir, wallet, provider: providerOverride, ne
   let gasPriceWei = 0n;
   if (provider) {
     try {
-      await _reconcilePending(provider, stateDir, state, artifact);
+      await _reconcilePending(provider, stateDir, state, artifact, network.id);
       // Reconcile writes fresh state to disk (including a newly verified contract address); reload so this
       // same view reflects it instead of rendering the pre-reconcile snapshot.
-      loaded = loadState(stateDir);
+      loaded = loadState(stateDir, network.id);
       state = loaded.state;
       const [block, gasPrice] = await Promise.all([
         chain.readLatestBlock(provider).catch(() => null),
@@ -771,6 +1151,9 @@ async function getTestnetView({ stateDir, wallet, provider: providerOverride, ne
     poolMatches: null,
     addressesProvider: null,
     providerMatches: null,
+    // Per-router whitelist status read from the deployed contract (isRouterAllowed); null when unknown.
+    routers: [],
+    routersOk: null,
     explorerUrl: state.contractAddress && network.explorerAddress ? `${network.explorerAddress}${state.contractAddress}` : null,
     error: null,
   };
@@ -787,6 +1170,18 @@ async function getTestnetView({ stateDir, wallet, provider: providerOverride, ne
         contract.poolMatches = String(pool).toLowerCase() === network.aave.pool.toLowerCase();
         contract.addressesProvider = addressesProvider;
         contract.providerMatches = String(addressesProvider).toLowerCase() === network.aave.addressesProvider.toLowerCase();
+        contract.routers = await Promise.all(
+          _deploymentRouters(network).map(async (router) => {
+            let allowed = null;
+            try {
+              allowed = Boolean(await c.isRouterAllowed(router));
+            } catch {
+              allowed = null;
+            }
+            return { address: router, short: shortAddress(router, 8, 6), allowed };
+          })
+        );
+        contract.routersOk = contract.routers.length > 0 && contract.routers.every((r) => r.allowed === true);
       } else {
         contract.error = 'No contract code at the saved address. Deploy the contract again.';
       }
@@ -807,7 +1202,7 @@ async function getTestnetView({ stateDir, wallet, provider: providerOverride, ne
   }
   balances.push({
     symbol: network.nativeSymbol,
-    name: network.testnet ? 'Sepolia Ether' : 'Ether',
+    name: network.testnet ? 'Sepolia Ether' : `${_shortLabel(network)} ${network.nativeSymbol}`,
     address: null,
     decimals: 18,
     isNative: true,
@@ -852,8 +1247,8 @@ async function getTestnetView({ stateDir, wallet, provider: providerOverride, ne
 
   return {
     ok: true,
-    mode: 'testnet',
-    network: _testnetNetworkInfo(network),
+    mode,
+    network: _networkInfo(network),
     rpcError,
     blockNumber,
     gasPriceGwei: Number(gasPriceWei) / 1e9,
@@ -879,26 +1274,47 @@ async function getTestnetView({ stateDir, wallet, provider: providerOverride, ne
   };
 }
 
-/** Deploys FlashLoanArbitrage on Sepolia with the constructor arg = Aave PoolAddressesProvider (owner = sender). */
-async function deployTestnetContract({ bridge, account, stateDir, provider: providerOverride, networkName } = {}) {
+/**
+ * Deploys FlashLoanArbitrage on the selected network with the constructor arg = Aave
+ * PoolAddressesProvider and every enabled venue router as the initial whitelist (owner = sender).
+ * Testnets and the live networks in LIVE_NETWORKS are allowed; BSC / Polygon are refused.
+ */
+async function deployTestnetContract({ bridge, account, stateDir, provider: providerOverride, networkName, rpcUrl } = {}) {
   const network = getNetwork(networkName || TESTNET_ID);
+  _assertTradeEnabled(network);
   if (!account || !ADDRESS_RE.test(String(account))) throw new Error('Connect MetaMask first.');
-  const provider = await _getProvider(network, providerOverride);
+  const provider = await _getProvider(network, providerOverride, rpcUrl);
   const artifact = loadArtifact({ quiet: true });
+  const label = _shortLabel(network);
 
-  // Sanity-check the Aave provider before asking the user to pay gas.
+  // Sanity-check the Aave provider and every router before asking the user to pay gas.
   const poolFromProvider = await new ethers.Contract(network.aave.addressesProvider, ['function getPool() view returns (address)'], provider).getPool();
   if (String(poolFromProvider).toLowerCase() !== network.aave.pool.toLowerCase()) {
-    throw new Error('Aave PoolAddressesProvider.getPool() does not match the configured Sepolia Pool; refusing to deploy.');
+    throw new Error(`Aave PoolAddressesProvider.getPool() does not match the configured ${label} Pool; refusing to deploy.`);
+  }
+  const routers = _deploymentRouters(network);
+  if (routers.length === 0) throw new Error(`No enabled DEX router is configured for ${label}; refusing to deploy.`);
+  for (const router of routers) {
+    let code = null;
+    try {
+      code = await provider.getCode(router);
+    } catch (err) {
+      throw new Error(`Could not verify router ${shortAddress(router)} on ${label}: ${(err && err.message) || err}`);
+    }
+    if (!code || code === '0x') {
+      throw new Error(`Configured router ${shortAddress(router)} has no contract code on ${label}; refusing to deploy.`);
+    }
   }
   const balance = await provider.getBalance(account);
   if (balance === 0n) {
-    throw new Error(`Wallet ${shortAddress(account)} has no ${network.nativeSymbol} for deployment gas. Use a Sepolia faucet first.`);
+    throw new Error(
+      network.testnet
+        ? `Wallet ${shortAddress(account)} has no ${network.nativeSymbol} for deployment gas. Use a Sepolia faucet first.`
+        : `Wallet ${shortAddress(account)} has no ${network.nativeSymbol} for deployment gas. Fund the account on ${label} first.`
+    );
   }
 
   const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, provider);
-  const routers = _deploymentRouters(network);
-  if (routers.length === 0) throw new Error(`No enabled DEX router is configured for ${network.label}; refusing to deploy.`);
   const deployTx = await factory.getDeployTransaction(network.aave.addressesProvider, routers);
   const data = deployTx && deployTx.data;
   if (typeof data !== 'string' || !/^0x[0-9a-fA-F]+$/.test(data)) {
@@ -921,7 +1337,7 @@ async function deployTestnetContract({ bridge, account, stateDir, provider: prov
     network: network.id,
     contractAddress: null,
   };
-  _upsertHistory(stateDir, entry);
+  _upsertHistory(stateDir, entry, undefined, network.id);
 
   let txHash;
   try {
@@ -930,23 +1346,25 @@ async function deployTestnetContract({ bridge, account, stateDir, provider: prov
   } catch (err) {
     entry.status = 'failed';
     entry.error = err.message;
-    _upsertHistory(stateDir, entry);
+    _upsertHistory(stateDir, entry, undefined, network.id);
     throw err;
   }
   entry.txHash = txHash;
-  _upsertHistory(stateDir, entry);
+  _upsertHistory(stateDir, entry, undefined, network.id);
 
   const receipt = await _waitReceipt(provider, txHash);
   const explorerUrl = `${network.explorerTx}${txHash}`;
   if (!receipt) {
-    return { ok: true, pending: true, txHash, explorerUrl, status: 'pending' };
+    return { ok: true, pending: true, txHash, explorerUrl, status: 'pending', mode: network.testnet ? 'testnet' : 'live' };
   }
-  await _finalizeWithChain(provider, stateDir, entry, receipt, artifact);
+  await _finalizeWithChain(provider, stateDir, entry, receipt, artifact, network.id);
   // Only a deployment that was fully verified on-chain is reported as the contract address.
   const verified = entry.status === 'success';
   return {
     ok: true,
     pending: false,
+    mode: network.testnet ? 'testnet' : 'live',
+    network: _netInfo(network),
     txHash,
     explorerUrl,
     status: entry.status,
@@ -962,16 +1380,17 @@ async function deployTestnetContract({ bridge, account, stateDir, provider: prov
   };
 }
 
-/** Mints test tokens from the Aave faucet contract via a MetaMask transaction. */
-async function mintTestnetToken({ bridge, account, stateDir, symbol, provider: providerOverride, networkName } = {}) {
+/** Mints test tokens from the Aave faucet contract via a MetaMask transaction (testnets only). */
+async function mintTestnetToken({ bridge, account, stateDir, symbol, provider: providerOverride, networkName, rpcUrl } = {}) {
   const network = getNetwork(networkName || TESTNET_ID);
+  _assertTradeEnabled(network);
   if (!account || !ADDRESS_RE.test(String(account))) throw new Error('Connect MetaMask first.');
   const token = findToken(network, symbol);
   if (!token.faucetAmount) {
     throw new Error(`${token.symbol} is not mintable from the Aave faucet. Wrap test ${network.nativeSymbol} to get ${token.symbol} instead.`);
   }
   if (!network.aave.faucet) throw new Error(`No faucet is configured for ${network.label}.`);
-  const provider = await _getProvider(network, providerOverride);
+  const provider = await _getProvider(network, providerOverride, rpcUrl);
   const amountRaw = parseAmount(token.faucetAmount, token.decimals, 'faucet amount');
   const iface = new ethers.Interface(['function mint(address token, address to, uint256 amount)']);
   const data = iface.encodeFunctionData('mint', [token.address, account, amountRaw]);
@@ -987,7 +1406,7 @@ async function mintTestnetToken({ bridge, account, stateDir, symbol, provider: p
     amountRaw: amountRaw.toString(),
     amountHuman: token.faucetAmount,
   };
-  _upsertHistory(stateDir, entry);
+  _upsertHistory(stateDir, entry, undefined, network.id);
 
   let txHash;
   try {
@@ -995,17 +1414,17 @@ async function mintTestnetToken({ bridge, account, stateDir, symbol, provider: p
   } catch (err) {
     entry.status = 'failed';
     entry.error = err.message;
-    _upsertHistory(stateDir, entry);
+    _upsertHistory(stateDir, entry, undefined, network.id);
     throw err;
   }
   entry.txHash = txHash;
-  _upsertHistory(stateDir, entry);
+  _upsertHistory(stateDir, entry, undefined, network.id);
 
   const receipt = await _waitReceipt(provider, txHash);
   const explorerUrl = `${network.explorerTx}${txHash}`;
   if (!receipt) return { ok: true, pending: true, txHash, explorerUrl, status: 'pending', symbol: token.symbol, amountHuman: token.faucetAmount };
   const artifact = loadArtifact({ quiet: true });
-  await _finalizeWithChain(provider, stateDir, entry, receipt, artifact);
+  await _finalizeWithChain(provider, stateDir, entry, receipt, artifact, network.id);
   return {
     ok: true,
     pending: false,
@@ -1020,9 +1439,10 @@ async function mintTestnetToken({ bridge, account, stateDir, symbol, provider: p
   };
 }
 
-/** Wraps Sepolia ETH into WETH (WETH.deposit() payable) via MetaMask. */
-async function wrapTestnetEth({ bridge, account, stateDir, amountHuman, provider: providerOverride, networkName } = {}) {
+/** Wraps native ETH into WETH (WETH.deposit() payable) via MetaMask on the selected network. */
+async function wrapTestnetEth({ bridge, account, stateDir, amountHuman, provider: providerOverride, networkName, rpcUrl } = {}) {
   const network = getNetwork(networkName || TESTNET_ID);
+  _assertTradeEnabled(network);
   if (!account || !ADDRESS_RE.test(String(account))) throw new Error('Connect MetaMask first.');
   const amountRaw = parseAmount(_trimmed(amountHuman), 18, 'wrap amount');
   if (amountRaw <= 0n) throw new Error('Wrap amount must be greater than 0.');
@@ -1030,7 +1450,7 @@ async function wrapTestnetEth({ bridge, account, stateDir, amountHuman, provider
   const weth = Object.entries(network.tokens).find(([, t]) => t.address.toLowerCase() === network.wrappedNative.toLowerCase());
   if (!weth) throw new Error(`No wrapped native token is configured for ${network.label}.`);
   const [wethSymbol, wethToken] = weth;
-  const provider = await _getProvider(network, providerOverride);
+  const provider = await _getProvider(network, providerOverride, rpcUrl);
   if (provider) {
     const bal = await provider.getBalance(account);
     if (bal < amountRaw) {
@@ -1052,7 +1472,7 @@ async function wrapTestnetEth({ bridge, account, stateDir, amountHuman, provider
     amountRaw: amountRaw.toString(),
     amountHuman: amountText,
   };
-  _upsertHistory(stateDir, entry);
+  _upsertHistory(stateDir, entry, undefined, network.id);
 
   let txHash;
   try {
@@ -1060,17 +1480,17 @@ async function wrapTestnetEth({ bridge, account, stateDir, amountHuman, provider
   } catch (err) {
     entry.status = 'failed';
     entry.error = err.message;
-    _upsertHistory(stateDir, entry);
+    _upsertHistory(stateDir, entry, undefined, network.id);
     throw err;
   }
   entry.txHash = txHash;
-  _upsertHistory(stateDir, entry);
+  _upsertHistory(stateDir, entry, undefined, network.id);
 
   const receipt = await _waitReceipt(provider, txHash);
   const explorerUrl = `${network.explorerTx}${txHash}`;
   if (!receipt) return { ok: true, pending: true, txHash, explorerUrl, status: 'pending', symbol: wethSymbol, amountHuman: amountText };
   const artifact = loadArtifact({ quiet: true });
-  await _finalizeWithChain(provider, stateDir, entry, receipt, artifact);
+  await _finalizeWithChain(provider, stateDir, entry, receipt, artifact, network.id);
   return {
     ok: true,
     pending: false,
@@ -1086,9 +1506,35 @@ async function wrapTestnetEth({ bridge, account, stateDir, amountHuman, provider
 }
 
 /**
- * Builds the arbitrage route for Sepolia, simulates it with eth_call against the deployed contract, then asks
- * MetaMask to sign + broadcast `executeArbitrage(asset, amount, params)`. The receipt and its ArbExecuted
- * event are the only source of realised profit.
+ * Every DEX router the prepared transaction will call, taken from the encoded prepareOnly result
+ * (`params.routerBuy/routerSell` for the two-leg entry points, leg routers for the advanced ones).
+ */
+function _preparedRouters(result) {
+  const routers = new Set();
+  const add = (value) => {
+    if (typeof value === 'string' && ADDRESS_RE.test(value)) routers.add(value.toLowerCase());
+  };
+  if (result && result.params) {
+    add(result.params.routerBuy);
+    add(result.params.routerSell);
+  }
+  if (result && result.advancedParams) {
+    const legs = Array.isArray(result.advancedParams.legs)
+      ? result.advancedParams.legs
+      : [result.advancedParams.leg1, result.advancedParams.leg2];
+    for (const leg of legs) {
+      if (leg) add(leg.router);
+    }
+  }
+  return [...routers];
+}
+
+/**
+ * Builds the arbitrage route for the selected network, simulates it with eth_call against the deployed
+ * contract, checks the on-chain router whitelist and profit-after-gas guards, then asks MetaMask to sign +
+ * broadcast the execute transaction. The receipt and its ArbExecuted event are the only source of realised
+ * profit. Live networks (Base / Ethereum / Arbitrum) require a positive estimate after gas; Sepolia keeps the
+ * legacy behaviour where a missing gas conversion is tolerated.
  */
 async function executeTestnetArbitrage({
   bridge,
@@ -1101,8 +1547,14 @@ async function executeTestnetArbitrage({
   minProfitHuman,
   provider: providerOverride,
   networkName,
+  rpcUrl,
 } = {}) {
   const network = getNetwork(networkName || TESTNET_ID);
+  _assertTradeEnabled(network);
+  const label = _shortLabel(network);
+  const gasHint = network.testnet
+    ? 'Use a Sepolia faucet first.'
+    : `Fund the account with ${network.nativeSymbol} on ${label} first.`;
   if (!account || !ADDRESS_RE.test(String(account))) throw new Error('Connect MetaMask first.');
   const pairSpec = _trimmed(pair) || network.pairs[0].join('/');
   const pairObj = findPair(network, pairSpec);
@@ -1118,17 +1570,27 @@ async function executeTestnetArbitrage({
   }
 
   const artifact = loadArtifact({ quiet: true });
-  const contractAddress = loadState(stateDir).state.contractAddress;
+  const contractAddress = loadState(stateDir, network.id).state.contractAddress;
   if (!contractAddress) throw new Error('Deploy the FlashLoanArbitrage contract first.');
-  const provider = await _getProvider(network, providerOverride);
+  const provider = await _getProvider(network, providerOverride, rpcUrl);
 
   const code = await provider.getCode(contractAddress);
   if (!code || code === '0x') throw new Error(`No contract code at ${contractAddress} on ${network.label}. Deploy the contract again.`);
   const contract = new ethers.Contract(contractAddress, artifact.abi, provider);
-  const owner = await contract.owner();
+  const [owner, contractPool, contractProvider] = await Promise.all([contract.owner(), contract.POOL(), contract.ADDRESSES_PROVIDER()]);
   if (String(owner).toLowerCase() !== String(account).toLowerCase()) {
     throw new Error(
       `The deployed contract is owned by ${shortAddress(owner, 8, 6)}, but MetaMask is connected as ${shortAddress(account, 8, 6)}. executeArbitrage is owner-only: switch to the owner account or deploy a new contract.`
+    );
+  }
+  if (String(contractPool).toLowerCase() !== network.aave.pool.toLowerCase()) {
+    throw new Error(
+      `The deployed contract points to Aave Pool ${shortAddress(contractPool, 8, 6)}, not the configured ${label} Pool ${shortAddress(network.aave.pool, 8, 6)}. Deploy a new contract for ${label} and try again. Nothing was sent.`
+    );
+  }
+  if (String(contractProvider).toLowerCase() !== network.aave.addressesProvider.toLowerCase()) {
+    throw new Error(
+      `The deployed contract points to a different Aave PoolAddressesProvider than the configured ${label} one. Deploy a new contract for ${label} and try again. Nothing was sent.`
     );
   }
 
@@ -1140,6 +1602,7 @@ async function executeTestnetArbitrage({
     maxAmountHuman: _trimmed(maxAmountHuman),
     minProfitHuman: minProfitInput,
     contractAddress,
+    rpcUrl: _trimmed(rpcUrl),
     execute: false,
     prepareOnly: true,
     json: true,
@@ -1150,6 +1613,7 @@ async function executeTestnetArbitrage({
     return {
       ok: true,
       reason: 'no-opportunity',
+      mode: network.testnet ? 'testnet' : 'live',
       network: _netInfo(network),
       pair: result.pair,
       directionsChecked: result.directionsChecked || [],
@@ -1168,17 +1632,39 @@ async function executeTestnetArbitrage({
   if (simProfit <= 0n || expectedProfit <= 0n) {
     throw new Error('The route is not profitable at the current block; nothing was sent.');
   }
-  if (result.netAfterGasWei !== null && result.netAfterGasWei !== undefined && _big(result.netAfterGasWei) <= 0n) {
+  const hasNetAfterGas = result.netAfterGasWei !== null && result.netAfterGasWei !== undefined;
+  if (!network.testnet && !hasNetAfterGas) {
+    throw new Error('Could not convert the estimated gas cost into the borrowed token, so profit after gas is unknown; refusing to send a live transaction. Nothing was sent.');
+  }
+  if (hasNetAfterGas && _big(result.netAfterGasWei) <= 0n) {
     throw new Error('The estimated profit does not cover gas at the current gas price; nothing was sent.');
   }
   if (!result.tx || !result.tx.to || !result.tx.data) throw new Error('Could not encode the executeArbitrage transaction.');
   if (String(result.tx.to).toLowerCase() !== String(contractAddress).toLowerCase()) throw new Error('Prepared transaction targets the wrong contract.');
 
+  // The deployed contract only swaps through owner-whitelisted routers. Check every router the prepared
+  // transaction will touch so a stale deployment fails with a clear message before MetaMask opens.
+  const routeRouters = _preparedRouters(result);
+  if (routeRouters.length === 0) throw new Error('Could not determine the DEX routers for the prepared route; refusing to send.');
+  for (const router of routeRouters) {
+    let allowed = false;
+    try {
+      allowed = await contract.isRouterAllowed(router);
+    } catch (err) {
+      throw new Error(`Could not verify that router ${shortAddress(router, 8, 6)} is whitelisted on the deployed contract: ${(err && err.message) || err}. Nothing was sent.`);
+    }
+    if (!allowed) {
+      throw new Error(
+        `Router ${shortAddress(router, 8, 6)} is not whitelisted on the deployed contract (isRouterAllowed = false). Deploy a new contract with the current routers or ask the owner to allow it. Nothing was sent.`
+      );
+    }
+  }
+
   const walletBalance = await provider.getBalance(account);
-  if (walletBalance === 0n) throw new Error(`Wallet ${shortAddress(account)} has no ${network.nativeSymbol} for gas. Use a Sepolia faucet first.`);
+  if (walletBalance === 0n) throw new Error(`Wallet ${shortAddress(account)} has no ${network.nativeSymbol} for gas. ${gasHint}`);
   const gasCostWei = _big(result.gasCostWei);
   if (gasCostWei > 0n && walletBalance < gasCostWei) {
-    throw new Error(`Wallet ${shortAddress(account)} has ${fmtAmount(walletBalance, 18, { maxFrac: 6 })} ${network.nativeSymbol}, less than the estimated gas cost. Use a Sepolia faucet first.`);
+    throw new Error(`Wallet ${shortAddress(account)} has ${fmtAmount(walletBalance, 18, { maxFrac: 6 })} ${network.nativeSymbol}, less than the estimated gas cost. ${gasHint}`);
   }
 
   const flashToken = findToken(network, result.flashAsset);
@@ -1206,7 +1692,7 @@ async function executeTestnetArbitrage({
     direction: result.direction,
     route: { first: result.route.first, second: result.route.second },
   };
-  _upsertHistory(stateDir, entry);
+  _upsertHistory(stateDir, entry, undefined, network.id);
 
   let txHash;
   try {
@@ -1214,24 +1700,26 @@ async function executeTestnetArbitrage({
   } catch (err) {
     entry.status = 'failed';
     entry.error = err.message;
-    _upsertHistory(stateDir, entry);
+    _upsertHistory(stateDir, entry, undefined, network.id);
     throw err;
   }
   entry.txHash = txHash;
-  _upsertHistory(stateDir, entry);
+  _upsertHistory(stateDir, entry, undefined, network.id);
 
   const receipt = await _waitReceipt(provider, txHash);
   const explorerUrl = `${network.explorerTx}${txHash}`;
   if (!receipt) {
-    return { ok: true, pending: true, reason: 'route', txHash, explorerUrl, status: 'pending', pair: entry.pair, asset: entry.asset };
+    return { ok: true, pending: true, reason: 'route', mode: network.testnet ? 'testnet' : 'live', txHash, explorerUrl, status: 'pending', pair: entry.pair, asset: entry.asset };
   }
-  await _finalizeWithChain(provider, stateDir, entry, receipt, artifact);
+  await _finalizeWithChain(provider, stateDir, entry, receipt, artifact, network.id);
 
   const profit = typeof entry.profitRaw === 'string' && /^\d+$/.test(entry.profitRaw) ? BigInt(entry.profitRaw) : 0n;
   const fee = typeof entry.feeRaw === 'string' && /^\d+$/.test(entry.feeRaw) ? BigInt(entry.feeRaw) : 0n;
   return {
     ok: true,
     reason: 'route',
+    mode: network.testnet ? 'testnet' : 'live',
+    network: _netInfo(network),
     executed: entry.status === 'success',
     pending: false,
     status: entry.status,
@@ -1262,6 +1750,13 @@ module.exports = {
   listNetworks,
   scanReal,
   dryRunReal,
+  startSniper,
+  stopSniper,
+  sniperStatus,
+  startWatch,
+  stopWatch,
+  watchStatus,
+  scanLiquidations,
   connectTestnet,
   getTestnetView,
   deployTestnetContract,

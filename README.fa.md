@@ -10,6 +10,19 @@
 
 **آموزش (از صفر تا حرفه‌ای):** [فارسی](docs/tutorial.fa.md) | [English](docs/tutorial.md)
 
+## حمایت از پروژه
+
+اگر Flashloan-Arb-Pro برای شما مفید است، می‌توانید از توسعهٔ آن با کمک مالی حمایت کنید. سپاسگزاریم!
+
+| شبکه / دارایی | نشانی |
+| --- | --- |
+| ETH (اتریوم) | `0xb64A303b380C48988308ceD358CB0358971Fc34D` |
+| BNB (BNB Smart Chain) | `0xb64A303b380C48988308ceD358CB0358971Fc34D` |
+| SOL (سولانا) | `2AUxNLnszk46FBbf7hGaaJSKW9U1Aosb7MDotTHno89D` |
+| USDC (سولانا) | `2AUxNLnszk46FBbf7hGaaJSKW9U1Aosb7MDotTHno89D` |
+
+لطفاً هر دارایی را فقط روی شبکهٔ ذکرشده در بالا ارسال کنید و پیش از ارسال، نشانی را دوباره بررسی کنید.
+
 ## معرفی محصول
 
 Flashloan-Arb-Pro گردش‌کارهای مجزای زیر را دارد:

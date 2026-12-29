@@ -8,6 +8,19 @@
 
 **Tutorial (from zero to professional):** [English](docs/tutorial.md) | [فارسی](docs/tutorial.fa.md)
 
+## Support the project
+
+If Flashloan-Arb-Pro is useful to you, you can support its development with a donation. Thank you!
+
+| Network / asset | Address |
+| --- | --- |
+| ETH (Ethereum) | `0xb64A303b380C48988308ceD358CB0358971Fc34D` |
+| BNB (BNB Smart Chain) | `0xb64A303b380C48988308ceD358CB0358971Fc34D` |
+| SOL (Solana) | `2AUxNLnszk46FBbf7hGaaJSKW9U1Aosb7MDotTHno89D` |
+| USDC (Solana) | `2AUxNLnszk46FBbf7hGaaJSKW9U1Aosb7MDotTHno89D` |
+
+Please send each asset only on the network listed above and double-check the address before sending.
+
 ## Product overview
 
 Flashloan-Arb-Pro provides these distinct workflows:
